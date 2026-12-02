@@ -163,7 +163,7 @@ struct ConversationNavigationMenu: View {
                         .lineLimit(1)
                 }
                 .padding(.leading, 16)
-                .padding(.trailing, 8)
+                .padding(.trailing, 16)
                 .padding(.vertical, 12)
                 .frame(maxWidth: .infinity, minHeight: 88, alignment: .leading)
                 .contentShape(Rectangle())
@@ -172,20 +172,6 @@ struct ConversationNavigationMenu: View {
             .accessibilityValue(isSelected ? strings("已选择") : "")
             .accessibilityAddTraits(isSelected ? .isSelected : [])
             .accessibilityIdentifier("menu.session.\(session.id)")
-
-            Button {} label: {
-                Text("▤")
-                    .font(.body)
-                    .foregroundStyle(Palette.controlGlyph.opacity(0.35))
-                    .frame(width: 38, height: 42)
-                    .frame(minWidth: 44, minHeight: 44)
-            }
-            .buttonStyle(.plain)
-            .disabled(true)
-            .accessibilityLabel(strings("\(session.title)的对话统计"))
-            .accessibilityHint(strings("当前对话统计将在后续版本中提供"))
-            .accessibilityIdentifier("menu.sessionStatistics.\(session.id)")
-            .padding(.trailing, 7)
         }
         .background(isSelected ? Palette.selected : .clear, in: RoundedRectangle(cornerRadius: 16))
         .overlay {

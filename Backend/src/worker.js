@@ -1,5 +1,6 @@
 import { APIError, requestModelJSON } from "./provider.js";
 import { validateGrammarRequest, generateGrammarEvaluation } from "./grammar.js";
+import { validateTranslationRequest, generateTranslation } from "./translation.js";
 
 // Native Worker APIs only. No provider SDK, client-supplied model, tools, or API keys.
 const MAX_BODY = 100_000;
@@ -183,7 +184,7 @@ export default {
         }
         return json({ status: "ok" });
       }
-      if (path !== "/v1/conversations/respond" && path !== "/v1/grammar/evaluate") return json({ error: { code: "not_found", message: "Not found", retryable: false } }, 404);
+      if (!["/v1/conversations/respond", "/v1/grammar/evaluate", "/v1/messages/translate"].includes(path)) return json({ error: { code: "not_found", message: "Not found", retryable: false } }, 404);
       if (request.method !== "POST") return json({ error: { code: "method_not_allowed", message: "POST required", retryable: false } }, 405);
       const hasGradingAccess = gradingAccessIsConfigured(env);
       if (!env.OPENAI_API_KEY || (!env.XIAOLIAO_CLIENT_TOKEN && !hasGradingAccess) || !env.CHAT_GATEWAY) {
@@ -194,10 +195,12 @@ export default {
         throw new APIError(401, "unauthorized", "测试访问凭证无效。");
       }
       const isGrammar = path === "/v1/grammar/evaluate";
-      const value = isGrammar ? validateGrammarRequest(await readJSON(request)) : validateRequest(await readJSON(request));
+      const isTranslation = path === "/v1/messages/translate";
+      const validate = isTranslation ? validateTranslationRequest : isGrammar ? validateGrammarRequest : validateRequest;
+      const value = validate(await readJSON(request));
       // One beta-wide gate: changing device IDs cannot bypass the paid-call limits.
       const gateway = env.CHAT_GATEWAY.get(env.CHAT_GATEWAY.idFromName("private-beta"));
-      return await gateway.fetch(new Request(isGrammar ? "https://gateway.internal/grammar" : "https://gateway.internal/respond", {
+      return await gateway.fetch(new Request(isTranslation ? "https://gateway.internal/translation" : isGrammar ? "https://gateway.internal/grammar" : "https://gateway.internal/respond", {
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(value)
       }));
     } catch (error) { return failure(error); }
@@ -210,9 +213,11 @@ export class ConversationGateway {
   async fetch(httpRequest) {
     try {
       const isGrammar = new URL(httpRequest.url).pathname === "/grammar";
-      const request = isGrammar ? validateGrammarRequest(await readJSON(httpRequest)) : validateRequest(await readJSON(httpRequest));
+      const isTranslation = new URL(httpRequest.url).pathname === "/translation";
+      const validate = isTranslation ? validateTranslationRequest : isGrammar ? validateGrammarRequest : validateRequest;
+      const request = validate(await readJSON(httpRequest));
       const hash = await digest(JSON.stringify(request));
-      const key = isGrammar ? `grammar:${request.requestID}` : `reply:${request.requestID}`;
+      const key = `${isTranslation ? "translation" : isGrammar ? "grammar" : "reply"}:${request.requestID}`;
       const now = Date.now();
       const cached = await this.state.storage.transaction(async storage => {
         const previous = await storage.get(key);
@@ -240,7 +245,8 @@ export class ConversationGateway {
       if (cached) return json(cached);
       if (await this.state.storage.getAlarm() === null) await this.state.storage.setAlarm(now + 3_600_000);
       try {
-        const result = isGrammar ? await generateGrammarEvaluation(request, this.env) : await generateReply(request, this.env);
+        const result = isTranslation ? await generateTranslation(request, this.env)
+          : isGrammar ? await generateGrammarEvaluation(request, this.env) : await generateReply(request, this.env);
         await this.state.storage.put(key, { hash, startedAt: now, expiresAt: now + CACHE_MS, result });
         return json(result);
       } catch (error) {
@@ -255,7 +261,8 @@ export class ConversationGateway {
     const now = Date.now();
     const replies = await this.state.storage.list({ prefix: "reply:" });
     const grammar = await this.state.storage.list({ prefix: "grammar:" });
-    const entries = new Map([...replies, ...grammar]);
+    const translations = await this.state.storage.list({ prefix: "translation:" });
+    const entries = new Map([...replies, ...grammar, ...translations]);
     const expired = [...entries].filter(([, value]) => value.expiresAt <= now).map(([key]) => key);
     if (expired.length) await this.state.storage.delete(expired);
     if (entries.size > expired.length) await this.state.storage.setAlarm(now + 3_600_000);

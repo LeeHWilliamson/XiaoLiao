@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreMedia
 import Foundation
 import Speech
 
@@ -43,24 +44,26 @@ nonisolated struct LocalSpeechTranscriber: Sendable {
         guard FileManager.default.fileExists(atPath: clip.url.path) else { throw SpeechTranscriptionError.recordingUnavailable }
         let english = Locale(identifier: "en-US")
         if SpeechTranscriber.isAvailable, let locale = await SpeechTranscriber.supportedLocale(equivalentTo: english) {
-            let transcriber = SpeechTranscriber(locale: locale, preset: .transcription)
+            let preset = SpeechTranscriber.Preset.transcription
+            let transcriber = SpeechTranscriber(locale: locale, transcriptionOptions: preset.transcriptionOptions,
+                reportingOptions: preset.reportingOptions, attributeOptions: preset.attributeOptions.union([.audioTimeRange]))
             return try await recognize(clip, module: transcriber) {
-                var text = ""
+                var text = AttributedString()
                 for try await result in transcriber.results {
                     try Task.checkCancellation()
-                    text += String(result.text.characters)
+                    if result.isFinal { text.append(result.text) }
                 }
                 return text
             }
         }
         if let locale = await DictationTranscriber.supportedLocale(equivalentTo: english) {
             // DictationTranscriber supports ONLY on-device models, never server fallback.
-            let transcriber = DictationTranscriber(locale: locale, preset: .longDictation)
+            let transcriber = DictationTranscriber(locale: locale, preset: .timeIndexedLongDictation)
             return try await recognize(clip, module: transcriber) {
-                var text = ""
+                var text = AttributedString()
                 for try await result in transcriber.results {
                     try Task.checkCancellation()
-                    text += String(result.text.characters)
+                    if result.isFinal { text.append(result.text) }
                 }
                 return text
             }
@@ -68,8 +71,30 @@ nonisolated struct LocalSpeechTranscriber: Sendable {
         throw SpeechTranscriptionError.unsupported
     }
 
+    /// Separately testable conversion of real attributed results into durable value metadata.
+    static func transcription(from attributed: AttributedString, duration: TimeInterval) throws -> Message.Transcription {
+        let rawText = String(attributed.characters)
+        let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { throw SpeechTranscriptionError.noSpeech }
+        guard text.utf16.count <= 4000 else { throw SpeechTranscriptionError.tooLong }
+        let leading = rawText.range(of: text).map { String(rawText[..<$0.lowerBound]).utf16.count } ?? 0
+        var timings: [Message.Transcription.TimedSegment] = []
+        for run in attributed.runs {
+            guard let time = run[AttributeScopes.SpeechAttributes.TimeRangeAttribute.self] else { continue }
+            let start = String(attributed[attributed.startIndex..<run.range.lowerBound].characters).utf16.count - leading
+            let end = start + String(attributed[run.range].characters).utf16.count
+            let boundedStart = max(0, start), boundedEnd = min(text.utf16.count, end)
+            guard boundedEnd > boundedStart else { continue }
+            timings.append(.init(textSpan: .init(startUTF16: boundedStart, lengthUTF16: boundedEnd - boundedStart),
+                                 startSeconds: time.start.seconds, endSeconds: CMTimeRangeGetEnd(time).seconds))
+        }
+        let transcript = Message.Transcription(text: text, confidence: nil, timedSegments: timings.isEmpty ? nil : timings)
+        // Timing is optional enrichment. Never lose usable recognized text to invalid/missing time codes.
+        return transcript.hasValidTiming(audioDuration: duration) ? transcript : .init(text: text, confidence: nil)
+    }
+
     private static func recognize(_ clip: LocalAudioClip, module: any SpeechModule,
-                                  collect: @escaping @Sendable () async throws -> String) async throws -> Message.Transcription {
+                                  collect: @escaping @Sendable () async throws -> AttributedString) async throws -> Message.Transcription {
         do {
             if let installation = try await AssetInventory.assetInstallationRequest(supporting: [module]) {
                 try await withTaskCancellationHandler {
@@ -95,12 +120,9 @@ nonisolated struct LocalSpeechTranscriber: Sendable {
                 } else {
                     await analyzer.cancelAndFinishNow()
                 }
-                let rawText = try await collector.value
-                let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let attributed = try await collector.value
                 try Task.checkCancellation()
-                guard !text.isEmpty else { throw SpeechTranscriptionError.noSpeech }
-                guard text.utf16.count <= 4000 else { throw SpeechTranscriptionError.tooLong }
-                return Message.Transcription(text: text, confidence: nil)
+                return try transcription(from: attributed, duration: clip.duration)
             } catch {
                 await analyzer.cancelAndFinishNow()
                 collector.cancel()

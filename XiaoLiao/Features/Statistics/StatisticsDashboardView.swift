@@ -108,7 +108,7 @@ struct StatisticsDashboardView: View {
     @ViewBuilder
     private func dashboardContent(_ snapshot: StatisticsSnapshot) -> some View {
         if snapshot.overall.textAnalyzedAttempts == 0 && snapshot.overall.grammarEvaluatedAttempts == 0 {
-            Text(strings(conversationID == nil ? "暂时还没有学习分析数据。这里会展示全部对话的学习记录。" : "暂时还没有本次对话的分析数据。发送练习消息后，已有结果会显示在这里。"))
+            Text(strings(conversationID == nil ? "从一段英语练习开始。发送文字或完成录音转写后，已有分析结果会汇总在这里。" : "本次对话尚无分析结果。发送英语文字，或录音并完成转写后，再来查看。"))
                 .font(.callout)
                 .padding(16)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -121,6 +121,8 @@ struct StatisticsDashboardView: View {
             Text(strings("已评估 \(snapshot.overall.grammarEvaluatedAttempts) / \(snapshot.overall.practiceAttempts) 次练习；不确定的机会不计入准确率。"))
                 .font(.caption)
             Text(strings("AI 语法分析 · 根据本条消息的上下文判断"))
+                .font(.caption)
+            Text(strings("— 表示尚无可评分结果，不代表零分。AI 判断可能有误，准确率不代表标准化英语水平。"))
                 .font(.caption)
             if pendingGrammarCount > 0 || failedGrammarCount > 0 {
                 Text(strings("待分析 \(pendingGrammarCount) 条 · 未完成 \(failedGrammarCount) 条"))
@@ -159,7 +161,7 @@ struct StatisticsDashboardView: View {
                 .font(.subheadline.weight(.semibold))
             StatisticsLineChart(points: dashboard.vocabularyTrend, dates: dashboard.dateDomain, format: .diversity,
                                 emptyMessage: strings("词数足够时显示多样性趋势"), identifier: "stats.vocabulary.diversity")
-            Text(strings("每个窗口 \(snapshot.configuration.mattrWindowSize) 个词。当天已分析词数不足时不显示分数；重复使用的词仍计入。"))
+            Text(strings("每天至少需要 \(snapshot.configuration.mattrWindowSize) 个已分析的英语词，才会显示当天的多样性分数。继续用英语聊天即可积累；重复的词也计入词数。"))
                 .font(.caption)
         }
 
@@ -174,6 +176,8 @@ struct StatisticsDashboardView: View {
             Text(strings("句子已分析 \(snapshot.overall.textAnalyzedAttempts) / \(snapshot.overall.practiceAttempts) 次练习；分句已分析 \(snapshot.overall.clauseAnalyzedAttempts) / \(snapshot.overall.practiceAttempts) 次。平均值仅使用有分句分析的句子。"))
                 .font(.caption)
             Text(strings("— 表示尚无分析结果。每次发送和编辑都计为一次练习。"))
+                .font(.caption)
+            Text(strings("分句分析尚未提供，相关数值暂时显示为 —。"))
                 .font(.caption)
         }
     }

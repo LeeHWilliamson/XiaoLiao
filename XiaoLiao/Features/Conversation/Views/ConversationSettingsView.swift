@@ -70,10 +70,22 @@ struct ConversationSettingsView: View {
                 .accessibilityIdentifier("settings.learningPreferences.input")
             Text(strings("\(preferencesDraft.utf16.count) / 2000 字符"))
                 .font(.caption).foregroundStyle(XiaoLiaoTheme.muted)
-            Text(strings("仅在此设备保存，并随 AI 对话请求发送。保存后适用于所有对话的后续新回复；已排队的请求和重试保留原内容。"))
+            Text(strings("保存在此设备，并随 AI 对话请求发送。保存后用于所有对话的新回复。"))
                 .font(.caption).foregroundStyle(XiaoLiaoTheme.muted)
-            Text(strings("蓝色消息中的持续调整优先于对话主题，对话主题优先于这里的偏好。语气、用词和长度的明确设置仍适用于对应选项；未手动选择的选项仅作默认值。清空并保存即可移除偏好。"))
-                .font(.caption).foregroundStyle(XiaoLiaoTheme.muted)
+            DisclosureGroup {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(strings("已排队的回复和重试保留原来的偏好。清空并保存即可移除偏好。"))
+                    Text(strings("蓝色消息中的持续调整优先于对话主题，对话主题优先于学习偏好。手动选择的语气、用词和长度仍以设置为准。"))
+                }
+                .font(.caption)
+                .foregroundStyle(XiaoLiaoTheme.muted)
+                .fixedSize(horizontal: false, vertical: true)
+            } label: {
+                Text(strings("偏好如何生效"))
+                    .font(.subheadline)
+                    .frame(minHeight: 44)
+            }
+            .tint(XiaoLiaoTheme.green)
             if preferencesDraft.utf16.count > LearningPreferencesStore.maximumLength {
                 Text("Learning preferences must be 2,000 characters or fewer.")
                     .font(.caption).foregroundStyle(XiaoLiaoTheme.red)

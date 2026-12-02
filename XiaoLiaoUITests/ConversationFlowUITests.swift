@@ -136,8 +136,7 @@ final class ConversationFlowUITests: XCTestCase {
         XCTAssertTrue(app.buttons["settings.tone.casual"].waitForExistence(timeout: 5))
         openMenu(in: app)
         let conversationStats = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "menu.sessionStatistics.")).firstMatch
-        XCTAssertTrue(conversationStats.exists)
-        XCTAssertFalse(conversationStats.isEnabled)
+        XCTAssertFalse(conversationStats.exists)
         app.buttons["menu.close"].tap()
         XCTAssertTrue(app.buttons["settings.tone.casual"].exists)
     }

@@ -310,3 +310,70 @@ final class ConversationAudioTests: XCTestCase {
         return LocalAudioClip(url: url, duration: 0.1)
     }
 }
+
+extension ConversationAudioTests {
+    func testSpeechRangesMatchExactRepeatedWordsContractionsAndUnicode() throws {
+        let text = "  🐢 I don't don't.\n你好 tea "
+        let words = SpeechPlaybackText.words(in: text)
+        XCTAssertEqual(try words.map { String(text[try XCTUnwrap($0.range(in: text))]) }, ["🐢", "I", "don't", "don't.", "你好", "tea"])
+        let repeated = (text as NSString).range(of: "don't.")
+        let active = SpeechPlaybackText.highlightedWords(in: text,
+            spokenRange: .init(startUTF16: repeated.location, lengthUTF16: repeated.length))
+        XCTAssertEqual(active, [words[3]])
+        let contraction = (text as NSString).range(of: "n't")
+        XCTAssertEqual(SpeechPlaybackText.highlightedWords(in: text,
+            spokenRange: .init(startUTF16: contraction.location, lengthUTF16: contraction.length)), [words[2]])
+        let phrase = (text as NSString).range(of: "I don't")
+        XCTAssertEqual(SpeechPlaybackText.highlightedWords(in: text,
+            spokenRange: .init(startUTF16: phrase.location, lengthUTF16: phrase.length)), [words[1], words[2]])
+        XCTAssertTrue(SpeechPlaybackText.highlightedWords(in: text, spokenRange: nil).isEmpty)
+        XCTAssertTrue(SpeechPlaybackText.highlightedWords(in: text,
+            spokenRange: .init(startUTF16: Int.max, lengthUTF16: 1)).isEmpty)
+        XCTAssertTrue(SpeechPlaybackText.words(in: " \n\t").isEmpty)
+    }
+
+    func testRecordedWordTimingKeepsSilenceGapsAndHalfOpenBoundaries() throws {
+        let transcript = Message.Transcription(text: "tea tea", confidence: nil, timedSegments: [
+            .init(textSpan: .init(startUTF16: 0, lengthUTF16: 3), startSeconds: 0.5, endSeconds: 0.8),
+            .init(textSpan: .init(startUTF16: 4, lengthUTF16: 3), startSeconds: 1.2, endSeconds: 1.6)
+        ])
+        XCTAssertTrue(transcript.hasValidTiming(audioDuration: 2))
+        XCTAssertNil(transcript.textSpan(at: 0))
+        XCTAssertEqual(transcript.textSpan(at: 0.5)?.startUTF16, 0)
+        XCTAssertNil(transcript.textSpan(at: 0.8))
+        XCTAssertNil(transcript.textSpan(at: 1))
+        XCTAssertEqual(transcript.textSpan(at: 1.2)?.startUTF16, 4)
+        XCTAssertNil(transcript.textSpan(at: 1.6))
+        XCTAssertNil(transcript.textSpan(at: .nan))
+        XCTAssertNil(transcript.textSpan(at: -1))
+        XCTAssertEqual(try JSONDecoder().decode(Message.Transcription.self, from: JSONEncoder().encode(transcript)), transcript)
+        let legacy = try JSONDecoder().decode(Message.Transcription.self, from: Data(#"{"text":"tea tea","confidence":null}"#.utf8))
+        XCTAssertNil(legacy.timedSegments)
+        XCTAssertNil(legacy.textSpan(at: 1))
+        XCTAssertTrue(legacy.hasValidTiming())
+    }
+
+    func testInvalidTimelinesAreRejectedBeforeHistoryOrPlaybackUsesThem() {
+        for segment in [
+            Message.Transcription.TimedSegment(textSpan: .init(startUTF16: 0, lengthUTF16: 1), startSeconds: .nan, endSeconds: 1),
+            .init(textSpan: .init(startUTF16: 0, lengthUTF16: 1), startSeconds: 0, endSeconds: .infinity),
+            .init(textSpan: .init(startUTF16: 0, lengthUTF16: 1), startSeconds: -1, endSeconds: 1),
+            .init(textSpan: .init(startUTF16: 0, lengthUTF16: 1), startSeconds: 1, endSeconds: 1),
+            .init(textSpan: .init(startUTF16: 0, lengthUTF16: 0), startSeconds: 0, endSeconds: 1),
+            .init(textSpan: .init(startUTF16: 10, lengthUTF16: 1), startSeconds: 0, endSeconds: 1),
+            .init(textSpan: .init(startUTF16: 0, lengthUTF16: 1), startSeconds: 0, endSeconds: 3)
+        ] {
+            XCTAssertFalse(Message.Transcription(text: "tea", confidence: nil, timedSegments: [segment]).hasValidTiming(audioDuration: 2))
+        }
+        let overlapping = Message.Transcription(text: "tea tea", confidence: nil, timedSegments: [
+            .init(textSpan: .init(startUTF16: 0, lengthUTF16: 3), startSeconds: 0, endSeconds: 1),
+            .init(textSpan: .init(startUTF16: 4, lengthUTF16: 3), startSeconds: 0.5, endSeconds: 1.5)
+        ])
+        XCTAssertFalse(overlapping.hasValidTiming())
+        let id = UUID().uuidString
+        let message = Message(conversationID: id, senderRole: .user, modality: .spoken,
+            content: .audio(.init(storageKey: UUID().uuidString + ".caf", durationSeconds: 2)), transcription: overlapping)
+        let session = ConversationSession(id: id, title: "Timing", prompt: "Practice", messages: [message], settings: .init())
+        XCTAssertThrowsError(try session.validate())
+    }
+}

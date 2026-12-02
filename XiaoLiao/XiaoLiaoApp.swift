@@ -37,6 +37,7 @@ struct XiaoLiaoApp: App {
         return .persistent(replyGenerator: { request in try await service.respond(to: request) },
                            grammarEvaluator: { request in try await service.evaluateGrammar(request) },
                            audioTranscriber: { clip in try await LocalSpeechTranscriber.transcribe(clip) },
-                           learningPreferences: .configured())
+                           learningPreferences: .configured(),
+                           messageTranslator: { request in try await service.translateMessage(request) })
     }
 }

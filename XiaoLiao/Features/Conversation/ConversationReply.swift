@@ -185,6 +185,9 @@ nonisolated struct ConversationReplyService: Sendable {
         catch { throw ConversationReplyError.unavailable }
         guard let response = response as? HTTPURLResponse else { throw ConversationReplyError.invalidResponse }
         guard response.statusCode == 200 else {
+            if response.statusCode == 404, path == "v1/messages/translate" {
+                throw ConversationReplyError.server("Chinese translation is not available on this server yet. Deploy the latest Worker and retry.")
+            }
             if response.statusCode == 401, access.isGrading {
                 throw ConversationReplyError.server(GradingAccessError.invalidCode.localizedDescription)
             }
@@ -197,5 +200,68 @@ nonisolated struct ConversationReplyService: Sendable {
             throw ConversationReplyError.invalidResponse
         }
         return result
+    }
+}
+
+/// Explicit, on-demand translation of one committed learner version. Never contains audio or chat history.
+nonisolated struct MessageTranslationRequest: Codable, Equatable, Sendable {
+    static let currentVersion = "translation-zh-Hans-v1"
+    let requestID: String
+    let conversationID: String
+    let messageID: String
+    let messageRevision: Int
+    let textSource: ObservationMetadata.TextSource
+    let text: String
+    let translationVersion: String
+
+    init?(message: Message) {
+        guard message.senderRole == .user, message.purpose == .conversationPractice,
+              message.status == .complete, message.origin != .fixture,
+              UUID(uuidString: message.id) != nil, UUID(uuidString: message.conversationID) != nil,
+              message.revision > 0, message.revision <= 9_007_199_254_740_991,
+              let source = message.statisticsText, source.text.utf16.count <= 4000,
+              !source.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        requestID = UUID().uuidString
+        conversationID = message.conversationID
+        messageID = message.id
+        messageRevision = message.revision
+        textSource = source.source
+        text = source.text
+        translationVersion = Self.currentVersion
+    }
+
+    func matches(_ message: Message) -> Bool {
+        message.id == messageID && message.conversationID == conversationID && message.revision == messageRevision
+            && message.senderRole == .user && message.purpose == .conversationPractice && message.status == .complete
+            && message.statisticsText?.source == textSource && message.statisticsText?.text == text
+    }
+}
+
+nonisolated struct MessageTranslationResponse: Codable, Equatable, Sendable {
+    let requestID: String
+    let conversationID: String
+    let messageID: String
+    let messageRevision: Int
+    let textSource: ObservationMetadata.TextSource
+    let translationVersion: String
+    let text: String
+    let model: String
+
+    func validate(for request: MessageTranslationRequest) throws {
+        guard requestID == request.requestID, conversationID == request.conversationID, messageID == request.messageID,
+              messageRevision == request.messageRevision, textSource == request.textSource,
+              translationVersion == request.translationVersion, translationVersion == MessageTranslationRequest.currentVersion,
+              !model.isEmpty, model.utf16.count <= 200, text.utf16.count <= 8000,
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw ConversationReplyError.invalidResponse
+        }
+    }
+}
+
+extension ConversationReplyService {
+    func translateMessage(_ request: MessageTranslationRequest) async throws -> MessageTranslationResponse {
+        let response: MessageTranslationResponse = try await send(request, path: "v1/messages/translate")
+        try response.validate(for: request)
+        return response
     }
 }

@@ -8,6 +8,10 @@ struct MessageRow: View {
     private var isSelected: Bool { viewModel.selectedMessageID == message.id }
     private var isPartner: Bool { message.senderRole == .aiPartner }
     private var isSpokenLearner: Bool { message.senderRole == .user && message.modality == .spoken }
+    private var spokenRange: ObservationTextSpan? {
+        guard let sourceText else { return nil }
+        return viewModel.audio.highlightedSpan(for: message.id, text: sourceText)
+    }
     private var sourceText: String? {
         if let transcript = message.transcription?.text { return transcript }
         if case let .text(text) = message.content { return text }
@@ -37,6 +41,14 @@ struct MessageRow: View {
                         .font(.caption).foregroundStyle(XiaoLiaoTheme.muted)
                     if showsAudio { audioBubble } else { textBubble }
                     detailCard
+                    if let observation = viewModel.grammarFeedback(for: message) {
+                        let corrections = observation.corrections(for: message)
+                        if !corrections.isEmpty {
+                            MessageGrammarFeedback(messageID: message.id, corrections: corrections,
+                                isAI: observation.metadata.provenance.method == .languageModel || observation.metadata.provenance.method == .hybrid)
+                                .id(message.id + ":" + observation.id)
+                        }
+                    }
                 }
                 .frame(maxWidth: 300, alignment: .leading)
                 if isPartner {
@@ -91,7 +103,7 @@ struct MessageRow: View {
                 Button { viewModel.selectMessage(message.id) } label: {
                     HStack(spacing: 12) {
                         if let sourceText, !sourceText.isEmpty {
-                            MessageRhythmDots(text: sourceText)
+                            MessageRhythmDots(text: sourceText, spokenRange: spokenRange)
                         } else {
                             Image(FigmaArtwork.recordingWaveLead.rawValue)
                                 .renderingMode(.template).resizable().scaledToFit()
@@ -109,7 +121,7 @@ struct MessageRow: View {
                 .accessibilityIdentifier("message.\(message.logicalMessageID)")
             }
             if (!isPartner || viewModel.details[message.id] == .transcript), let sourceText {
-                Text(sourceText).font(.body).foregroundStyle(foreground)
+                Text(highlightedCaption(sourceText)).font(.body)
                     .onTapGesture { viewModel.selectMessage(message.id) }
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("\(isPartner ? "detail" : "caption").\(message.id)")
@@ -131,6 +143,26 @@ struct MessageRow: View {
             RoundedRectangle(cornerRadius: 20)
                 .strokeBorder(isSelected ? XiaoLiaoTheme.green : isSpokenLearner ? .clear : XiaoLiaoTheme.border, lineWidth: 1)
         }
+    }
+
+    private func highlightedCaption(_ text: String) -> AttributedString {
+        var caption = AttributedString()
+        var cursor = text.startIndex
+        for span in SpeechPlaybackText.highlightedWords(in: text, spokenRange: spokenRange) {
+            guard let range = span.range(in: text) else { continue }
+            var prefix = AttributedString(String(text[cursor..<range.lowerBound]))
+            prefix.foregroundColor = foreground
+            caption.append(prefix)
+            var word = AttributedString(String(text[range]))
+            word.backgroundColor = isSpokenLearner ? XiaoLiaoTheme.paper : XiaoLiaoTheme.green
+            word.foregroundColor = isSpokenLearner ? XiaoLiaoTheme.green : XiaoLiaoTheme.surface
+            caption.append(word)
+            cursor = range.upperBound
+        }
+        var suffix = AttributedString(String(text[cursor...]))
+        suffix.foregroundColor = foreground
+        caption.append(suffix)
+        return caption
     }
 
     private var textBubble: some View {
@@ -177,7 +209,9 @@ struct MessageRow: View {
                 .opacity(viewModel.isAvailable(action, for: message) ? 1 : 0.45)
                 .accessibilityLabel(isPlaying && action == .play ? strings("暂停播放") : strings(action.label))
                 .accessibilityValue(isActive(action) ? strings("已选择") : strings("未选择"))
-                .accessibilityHint(viewModel.isAvailable(action, for: message) ? "" : strings("此消息没有可播放的录音或可朗读的伙伴回复，或该操作暂不可用"))
+                .accessibilityHint(viewModel.isAvailable(action, for: message) ? "" : strings(action == .translate
+                    ? "翻译需要已发送的文字或已完成的录音转写，最多 4000 字符。"
+                    : "此消息没有可播放的录音或可朗读的伙伴回复，或该操作暂不可用"))
                 .accessibilityIdentifier("action.\(message.id).\(action.rawValue)")
             }
         }
@@ -214,11 +248,27 @@ struct MessageRow: View {
 
     @ViewBuilder
     private var detailCard: some View {
-        if viewModel.details[message.id] == .translation, let text = viewModel.detailText(for: message) {
+        if viewModel.details[message.id] == .translation {
             VStack(alignment: .leading, spacing: 12) {
                 Text(strings("中文翻译")).font(.caption).foregroundStyle(XiaoLiaoTheme.green)
-                Text(text).font(.body).foregroundStyle(XiaoLiaoTheme.ink)
-                    .fixedSize(horizontal: false, vertical: true)
+                if let text = viewModel.detailText(for: message) {
+                    Text(text).font(.body).foregroundStyle(XiaoLiaoTheme.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if message.origin != .fixture {
+                        Text(strings("AI 翻译 · 根据这条消息生成"))
+                            .font(.caption).foregroundStyle(XiaoLiaoTheme.muted)
+                    }
+                } else if viewModel.translations[message.id]?.isLoading == true {
+                    ProgressView(strings("正在翻译…"))
+                        .accessibilityIdentifier("translation.loading.\(message.id)")
+                } else if let failure = viewModel.translations[message.id]?.failure {
+                    Text(strings.error(failure)).font(.callout)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button(strings("重试翻译")) { viewModel.retryTranslation(for: message.id) }
+                        .frame(minHeight: 44)
+                        .disabled(!viewModel.isAvailable(.translate, for: message))
+                        .accessibilityIdentifier("translation.retry.\(message.id)")
+                }
             }
             .padding(16).frame(maxWidth: .infinity, alignment: .leading)
             .xiaoLiaoCard()
@@ -227,25 +277,100 @@ struct MessageRow: View {
     }
 }
 
-/// Static word-position marks only. No elapsed-time guess is presented as
-/// speech alignment or pronunciation scoring; real word timing is a later step.
-private struct MessageRhythmDots: View {
-    let text: String
-    private var wordCount: Int { text.split(whereSeparator: { $0.isWhitespace }).count }
+/// Inline feedback is separate from message selection and the three existing message actions.
+private struct MessageGrammarFeedback: View {
+    @Environment(\.appStrings) private var strings
+    let messageID: String
+    let corrections: [GrammarObservation.Correction]
+    let isAI: Bool
+    @State private var isExpanded = false
 
     var body: some View {
-        ScrollView(.horizontal) {
-            LazyHStack(spacing: 12) {
-                ForEach(0..<wordCount, id: \.self) { _ in
-                    Image(FigmaArtwork.transcriptDot.rawValue)
-                        .renderingMode(.template).resizable().scaledToFit()
-                        .frame(width: 16, height: 16 * 15 / 17)
+        DisclosureGroup(isExpanded: $isExpanded) {
+            VStack(alignment: .leading, spacing: 16) {
+                Text(strings(isAI ? "AI 语法建议 · 原文不会自动修改" : "语法建议 · 原文不会自动修改"))
+                    .font(.caption).foregroundStyle(XiaoLiaoTheme.muted)
+                ForEach(corrections) { correction in
+                    VStack(alignment: .leading, spacing: 8) {
+                        if let category = GrammarObservation.TrackedCategory(rawValue: correction.category.categoryID) {
+                            Text(strings(category.title))
+                                .font(.caption.weight(.semibold)).foregroundStyle(XiaoLiaoTheme.green)
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(strings("原文片段")).font(.caption).foregroundStyle(XiaoLiaoTheme.muted)
+                            Text(correction.originalText)
+                                .accessibilityIdentifier("grammar.original.\(messageID).\(correction.id)")
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(strings("建议修改")).font(.caption).foregroundStyle(XiaoLiaoTheme.muted)
+                            Text(correction.suggestedText)
+                                .foregroundStyle(XiaoLiaoTheme.green)
+                                .accessibilityIdentifier("grammar.suggestion.\(messageID).\(correction.id)")
+                        }
+                        if let explanation = correction.explanation {
+                            Text(explanation).font(.subheadline)
+                        }
+                    }
+                    .font(.body)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                    .accessibilityElement(children: .contain)
                 }
             }
-            .background { Rectangle().frame(height: 1).opacity(0.35) }
+            .padding(.bottom, 12)
+        } label: {
+            Text(strings("\(corrections.count) 处语法建议"))
+                .font(.subheadline)
+                .foregroundStyle(XiaoLiaoTheme.green)
+                .frame(minHeight: 44, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .scrollIndicators(.hidden)
-        .frame(height: 32)
+        .tint(XiaoLiaoTheme.green)
+        .padding(.horizontal, 12)
+        .foregroundStyle(XiaoLiaoTheme.ink)
+        .xiaoLiaoCard(cornerRadius: 16)
+        .accessibilityIdentifier("grammar.feedback.\(messageID)")
+    }
+}
+
+/// Dots and the caption share exact source ranges. Changes are driven by real speech timing.
+private struct MessageRhythmDots: View {
+    let text: String
+    let spokenRange: ObservationTextSpan?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ScaledMetric(relativeTo: .caption) private var dotSize: CGFloat = 16
+    private var words: [ObservationTextSpan] { SpeechPlaybackText.words(in: text) }
+    private var highlighted: Set<Int> {
+        Set(SpeechPlaybackText.highlightedWords(in: text, spokenRange: spokenRange).map(\.startUTF16))
+    }
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal) {
+                LazyHStack(spacing: 12) {
+                    ForEach(words, id: \.startUTF16) { word in
+                        Image(FigmaArtwork.transcriptDot.rawValue)
+                            .renderingMode(.template).resizable().scaledToFit()
+                            .frame(width: dotSize, height: dotSize * 15 / 17)
+                            .opacity(highlighted.contains(word.startUTF16) ? 1 : 0.35)
+                            .overlay {
+                                Circle().strokeBorder(lineWidth: highlighted.contains(word.startUTF16) ? 2 : 0)
+                                    .padding(-3)
+                            }
+                            .padding(3)
+                            .id(word.startUTF16)
+                    }
+                }
+                .background { Rectangle().frame(height: 1).opacity(0.2) }
+                .padding(.horizontal, 3)
+            }
+            .scrollIndicators(.hidden)
+            .onChange(of: highlighted.min()) { _, current in
+                guard !reduceMotion, let current else { return }
+                withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo(current, anchor: .center) }
+            }
+        }
+        .frame(height: max(32, dotSize + 12))
         .accessibilityHidden(true)
     }
 }

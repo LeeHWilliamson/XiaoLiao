@@ -1,5 +1,7 @@
 import AVFoundation
+import CoreMedia
 import Foundation
+import Speech
 import XCTest
 @testable import XiaoLiao
 
@@ -386,5 +388,80 @@ private actor SpeechProbe {
         released = true
         continuation?.resume()
         continuation = nil
+    }
+}
+
+extension SpeechTranscriptionTests {
+    func testAttributedSpeechTimingKeepsUnicodeOffsetsWhenTrimmingText() throws {
+        var result = AttributedString("  ")
+        var turtle = AttributedString("🐢")
+        turtle[AttributeScopes.SpeechAttributes.TimeRangeAttribute.self] = CMTimeRange(
+            start: CMTime(seconds: 0.25, preferredTimescale: 1000), duration: CMTime(seconds: 0.25, preferredTimescale: 1000))
+        result.append(turtle)
+        result.append(AttributedString(" "))
+        var tea = AttributedString("tea.")
+        tea[AttributeScopes.SpeechAttributes.TimeRangeAttribute.self] = CMTimeRange(
+            start: CMTime(seconds: 0.8, preferredTimescale: 1000), duration: CMTime(seconds: 0.4, preferredTimescale: 1000))
+        result.append(tea)
+        result.append(AttributedString("  "))
+        let transcript = try LocalSpeechTranscriber.transcription(from: result, duration: 2)
+        XCTAssertEqual(transcript.text, "🐢 tea.")
+        XCTAssertNil(transcript.confidence)
+        let segments = try XCTUnwrap(transcript.timedSegments)
+        XCTAssertEqual(segments.map(\.textSpan), [.init(startUTF16: 0, lengthUTF16: 2), .init(startUTF16: 3, lengthUTF16: 4)])
+        XCTAssertEqual(segments[0].startSeconds, 0.25, accuracy: 0.0001)
+        XCTAssertEqual(segments[1].endSeconds, 1.2, accuracy: 0.0001)
+        XCTAssertNil(transcript.textSpan(at: 0.6))
+        XCTAssertEqual(transcript.textSpan(at: 1)?.startUTF16, 3)
+    }
+
+    func testMissingOrInvalidAppleTimingPreservesRecognizedTextWithoutInventedAlignment() throws {
+        let plain = try LocalSpeechTranscriber.transcription(from: AttributedString("  I like tea.  "), duration: 2)
+        XCTAssertEqual(plain.text, "I like tea.")
+        XCTAssertNil(plain.timedSegments)
+        var invalid = AttributedString("I like tea.")
+        invalid[AttributeScopes.SpeechAttributes.TimeRangeAttribute.self] = CMTimeRange(
+            start: .invalid, duration: CMTime(seconds: 0.5, preferredTimescale: 1000))
+        let preserved = try LocalSpeechTranscriber.transcription(from: invalid, duration: 2)
+        XCTAssertEqual(preserved.text, "I like tea.")
+        XCTAssertNil(preserved.timedSegments)
+        XCTAssertThrowsError(try LocalSpeechTranscriber.transcription(from: AttributedString("  "), duration: 2))
+    }
+
+    @MainActor
+    func testTimingSurvivesTranscriptCommitAndRelaunchWithoutChangingAttemptIdentity() async throws {
+        let root = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let dataDirectory = root.appendingPathComponent("Data", isDirectory: true)
+        let transcript = Message.Transcription(text: "  I like tea.  ", confidence: nil, timedSegments: [
+            .init(textSpan: .init(startUTF16: 2, lengthUTF16: 1), startSeconds: 0.005, endSeconds: 0.02),
+            .init(textSpan: .init(startUTF16: 4, lengthUTF16: 4), startSeconds: 0.03, endSeconds: 0.05),
+            .init(textSpan: .init(startUTF16: 9, lengthUTF16: 4), startSeconds: 0.06, endSeconds: 0.09)
+        ])
+        let model = ConversationViewModel.persistent(directory: dataDirectory, textAnalyzer: { _ in nil },
+            audioTranscriber: { _ in transcript })
+        model.suggestPrompt()
+        XCTAssertTrue(model.startConversation())
+        let clip = try makeClip(in: root)
+        let sessionID = try XCTUnwrap(model.activeSessionID)
+        XCTAssertTrue(model.commitRecording(clip, in: sessionID))
+        let original = try XCTUnwrap(model.messages.last)
+        await model.waitForPendingTranscriptions()
+        let spoken = try XCTUnwrap(model.messageVersions.first { $0.id == original.id })
+        XCTAssertEqual(spoken.id, original.id)
+        XCTAssertEqual(spoken.revision, original.revision)
+        XCTAssertEqual(spoken.createdAt, original.createdAt)
+        XCTAssertEqual(spoken.content, original.content)
+        XCTAssertEqual(spoken.transcription?.text, "I like tea.")
+        XCTAssertEqual(spoken.transcription?.timedSegments?.map(\.textSpan.startUTF16), [0, 2, 7])
+        let reloaded = try ConversationHistoryStore(directory: dataDirectory).load()
+        let saved = try XCTUnwrap(reloaded.first { $0.id == sessionID }?.messages.first { $0.id == original.id })
+        XCTAssertEqual(saved.transcription, spoken.transcription)
+        XCTAssertEqual(saved.audioAttachment, original.audioAttachment)
+        XCTAssertEqual(reloaded.flatMap(\.messages).filter(\.countsAsPractice).count, 1)
+        let request = try XCTUnwrap(MessageTranslationRequest(message: saved))
+        let wire = String(decoding: try JSONEncoder().encode(request), as: UTF8.self)
+        XCTAssertFalse(wire.contains("timedSegments"))
+        XCTAssertFalse(wire.contains(".caf"))
     }
 }

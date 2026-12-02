@@ -581,3 +581,185 @@ private actor ReplyProbe {
         continuation = nil
     }
 }
+
+extension ConversationReplyTests {
+    func testTranslationContractsAcceptTypedAndTranscribedLearnerVersionsOnly() throws {
+        let id = UUID().uuidString
+        let typed = Message(conversationID: id, senderRole: .user, modality: .written, content: .text("I ordered tea."))
+        let request = try XCTUnwrap(MessageTranslationRequest(message: typed))
+        XCTAssertEqual(request.text, "I ordered tea.")
+        XCTAssertEqual(request.textSource, .messageText)
+        XCTAssertTrue(request.matches(typed))
+        let audio = Message(conversationID: id, senderRole: .user, modality: .spoken,
+            content: .audio(.init(storageKey: UUID().uuidString + ".caf", durationSeconds: 2)))
+        XCTAssertNil(MessageTranslationRequest(message: audio))
+        let recognized = audio.attachingTranscription(.init(text: "I ordered coffee.", confidence: nil))
+        XCTAssertEqual(MessageTranslationRequest(message: recognized)?.textSource, .speechTranscription)
+        XCTAssertEqual(MessageTranslationRequest(message: recognized)?.text, "I ordered coffee.")
+        for excluded in [
+            Message(conversationID: id, senderRole: .aiPartner, modality: .written, content: .text("Hello")),
+            Message(conversationID: id, senderRole: .user, purpose: .systemAssistance, modality: .written, content: .text("Simpler")),
+            Message(conversationID: id, senderRole: .user, modality: .written, content: .text("Hello"), status: .failed),
+            Message(conversationID: id, senderRole: .user, modality: .written, content: .text("Hello"), origin: .fixture),
+            Message(conversationID: id, senderRole: .user, modality: .written, content: .text(String(repeating: "😀", count: 2001)))
+        ] { XCTAssertNil(MessageTranslationRequest(message: excluded)) }
+        let response = translationResponse(request)
+        XCTAssertNoThrow(try response.validate(for: request))
+        XCTAssertThrowsError(try translationResponse(request, text: " ").validate(for: request))
+        XCTAssertThrowsError(try translationResponse(request, text: String(repeating: "x", count: 8001)).validate(for: request))
+        let changed = typed.edited(content: .text("I ordered coffee."), transcription: nil)
+        XCTAssertFalse(request.matches(changed))
+        XCTAssertThrowsError(try response.validate(for: XCTUnwrap(MessageTranslationRequest(message: changed))))
+    }
+
+    @MainActor
+    func testTranslationIsExplicitAndCachedWithoutChangingConversationOrDraft() async throws {
+        let probe = TranslationProbe()
+        let (model, message) = translationModel { try await probe.translate($0) }
+        XCTAssertTrue(model.openConversation(message.conversationID))
+        let before = model.history
+        model.draft = "Unsent draft"
+        XCTAssertNil(model.translation(for: message))
+        let initialCalls = await probe.calls
+        XCTAssertTrue(initialCalls.isEmpty)
+        model.selectMessage(message.id)
+        model.perform(.translate, on: message.id)
+        await model.waitForPendingTranslations()
+        XCTAssertEqual(model.detailText(for: message), "我点了茶。")
+        model.perform(.translate, on: message.id) // Hide.
+        model.perform(.translate, on: message.id) // Show cached result.
+        await model.waitForPendingTranslations()
+        let calls = await probe.calls
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertEqual(model.history, before)
+        XCTAssertEqual(model.draft, "Unsent draft")
+        XCTAssertNil(model.replyIssue)
+        XCTAssertNil(model.storageIssue)
+    }
+
+    @MainActor
+    func testTranslationFailureWaitsForExplicitRetryWithSameRequest() async throws {
+        let probe = TranslationProbe(failFirst: true)
+        let (model, message) = translationModel { try await probe.translate($0) }
+        XCTAssertTrue(model.openConversation(message.conversationID))
+        model.selectMessage(message.id)
+        model.perform(.translate, on: message.id)
+        await model.waitForPendingTranslations()
+        XCTAssertNotNil(model.translations[message.id]?.failure)
+        XCTAssertNil(model.translation(for: message))
+        model.perform(.translate, on: message.id)
+        model.perform(.translate, on: message.id)
+        await model.waitForPendingTranslations()
+        var calls = await probe.calls
+        XCTAssertEqual(calls.count, 1)
+        model.retryTranslation(for: message.id)
+        await model.waitForPendingTranslations()
+        calls = await probe.calls
+        XCTAssertEqual(calls.count, 2)
+        XCTAssertEqual(calls[0], calls[1])
+        XCTAssertEqual(model.translation(for: message), "我点了茶。")
+        XCTAssertNil(model.replyIssue)
+        XCTAssertNil(model.storageIssue)
+    }
+
+    @MainActor
+    func testLateTranslationStaysWithOriginalVersionAcrossEditAndNavigation() async throws {
+        let gate = TranslationGate()
+        let (model, original) = translationModel { await gate.translate($0) }
+        XCTAssertTrue(model.openConversation(original.conversationID))
+        model.selectMessage(original.id)
+        model.perform(.translate, on: original.id)
+        await gate.waitUntilStarted()
+        XCTAssertEqual(model.translations[original.id]?.isLoading, true)
+        model.perform(.translate, on: original.id) // Hide and show while in flight.
+        model.perform(.translate, on: original.id)
+        model.perform(.edit, on: original.id)
+        model.draft = "I ordered coffee."
+        XCTAssertTrue(model.submitDraft())
+        let edited = try XCTUnwrap(model.messages.first { $0.replacesMessageID == original.id })
+        model.prepareNewConversation()
+        model.prompt = "Keep this unfinished topic"
+        model.draft = "Keep this draft"
+        let before = model.history
+        await gate.release()
+        await model.waitForPendingTranslations()
+        XCTAssertNil(model.activeSessionID)
+        XCTAssertEqual(model.prompt, "Keep this unfinished topic")
+        XCTAssertEqual(model.draft, "Keep this draft")
+        XCTAssertEqual(model.history, before)
+        XCTAssertEqual(model.translation(for: original), "我点了茶。")
+        XCTAssertNil(model.translation(for: edited))
+        let calls = await gate.callCount
+        XCTAssertEqual(calls, 1)
+        XCTAssertTrue(model.openConversation(original.conversationID))
+        model.selectMessage(edited.id)
+        model.perform(.translate, on: edited.id)
+        await model.waitForPendingTranslations()
+        XCTAssertEqual(model.translation(for: edited), "我点了咖啡。")
+        XCTAssertEqual(model.translation(for: original), "我点了茶。")
+    }
+
+    @MainActor
+    func testInvalidTranslationResponseNeverBecomesDisplayedTextAndPlainModelsStayOffline() async throws {
+        let (model, message) = translationModel { request in
+            MessageTranslationResponse(requestID: UUID().uuidString, conversationID: request.conversationID,
+                messageID: request.messageID, messageRevision: request.messageRevision, textSource: request.textSource,
+                translationVersion: request.translationVersion, text: "错误", model: "test")
+        }
+        XCTAssertTrue(model.openConversation(message.conversationID))
+        model.selectMessage(message.id)
+        model.perform(.translate, on: message.id)
+        await model.waitForPendingTranslations()
+        XCTAssertNil(model.translation(for: message))
+        XCTAssertNotNil(model.translations[message.id]?.failure)
+        let offline = ConversationViewModel(history: model.history, textAnalyzer: { _ in nil })
+        XCTAssertTrue(offline.openConversation(message.conversationID))
+        XCTAssertFalse(offline.isAvailable(.translate, for: message))
+    }
+
+    @MainActor
+    private func translationModel(translator: @escaping ConversationViewModel.MessageTranslator) -> (ConversationViewModel, Message) {
+        let id = UUID().uuidString
+        let message = Message(conversationID: id, senderRole: .user, modality: .written, content: .text("I ordered tea."))
+        let session = ConversationSession(id: id, title: "Cafe", prompt: "Order tea", messages: [message], settings: .init())
+        return (ConversationViewModel(history: [session], textAnalyzer: { _ in nil }, messageTranslator: translator), message)
+    }
+}
+
+nonisolated private func translationResponse(_ request: MessageTranslationRequest, text: String = "我点了茶。") -> MessageTranslationResponse {
+    MessageTranslationResponse(requestID: request.requestID, conversationID: request.conversationID,
+        messageID: request.messageID, messageRevision: request.messageRevision, textSource: request.textSource,
+        translationVersion: request.translationVersion, text: text, model: "test")
+}
+
+private actor TranslationProbe {
+    var calls: [MessageTranslationRequest] = []
+    let failFirst: Bool
+    init(failFirst: Bool = false) { self.failFirst = failFirst }
+    func translate(_ request: MessageTranslationRequest) throws -> MessageTranslationResponse {
+        calls.append(request)
+        if failFirst && calls.count == 1 { throw ConversationReplyError.unavailable }
+        return translationResponse(request)
+    }
+}
+
+private actor TranslationGate {
+    var callCount = 0
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var startWaiter: CheckedContinuation<Void, Never>?
+    func translate(_ request: MessageTranslationRequest) async -> MessageTranslationResponse {
+        callCount += 1
+        if callCount == 1 {
+            await withCheckedContinuation { continuation in
+                self.continuation = continuation
+                startWaiter?.resume()
+                startWaiter = nil
+            }
+        }
+        return translationResponse(request, text: request.text.contains("coffee") ? "我点了咖啡。" : "我点了茶。")
+    }
+    func waitUntilStarted() async {
+        if continuation == nil { await withCheckedContinuation { startWaiter = $0 } }
+    }
+    func release() { continuation?.resume(); continuation = nil }
+}

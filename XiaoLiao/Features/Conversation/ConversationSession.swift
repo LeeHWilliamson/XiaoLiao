@@ -88,7 +88,9 @@ nonisolated struct ConversationSession: Identifiable, Equatable, Codable, Sendab
             guard !message.id.isEmpty, records[message.id] == nil, message.conversationID == id,
                   message.revision > 0, message.revision < Int.max,
                   message.createdAt.timeIntervalSince1970.isFinite,
-                  validConfidence(message.transcription?.confidence) else { throw ValidationError.invalidMessage }
+                  validConfidence(message.transcription?.confidence),
+                  message.transcription?.timedSegments?.isEmpty != false || (message.modality == .spoken && message.audioAttachment != nil),
+                  message.transcription?.hasValidTiming(audioDuration: message.audioAttachment?.durationSeconds) ?? true else { throw ValidationError.invalidMessage }
             if message.purpose == .systemAssistance {
                 guard message.modality == .written, message.senderRole != .aiPartner,
                       case .text = message.content, message.transcription == nil else { throw ValidationError.invalidMessage }

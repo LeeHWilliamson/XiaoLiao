@@ -88,3 +88,26 @@ Deploy this checkout with `npx wrangler deploy` from `Backend` before testing th
 6. Exercise a long conversation beyond 40 turns. Accepted lasting guidance should survive through the saved summary even after its source exchange leaves the context window. This is a bounded explicit summary, not unlimited conversational memory.
 
 The local preference text is sent to the existing Cloudflare/OpenAI conversation path. There is no research upload or backend profile database; the existing recovery cache can retain generated reply/summary content for 24 hours. Provider retention caveats above still apply. Mocked tests verify transport/state contracts, not whether a live model interprets every preference/cancellation correctly. Native and live acceptance remain pending until performed.
+
+
+## Learner-message Chinese translation
+
+The current client adds on-demand Simplified Chinese translation through `POST /v1/messages/translate`. Deploy the updated Worker from `Backend` with `npx wrangler deploy`, then rebuild the app. Existing OpenAI configuration, beta/grading credentials and Durable Object binding are reused; no new secrets or bindings are needed. An older deployment will return 404 for this route.
+
+Select a sent learner bubble and tap **中文 / Chinese**. Typed text and completed local speech transcripts (up to 4,000 UTF-16 units) are translated independently of partner replies and grammar. The original message/audio is preserved. The card displays loading, AI attribution, or failure with **Retry translation**. Translated bodies remain Chinese in either interface language. Partner live-message translation remains outside this increment; historical demo translations remain local fixtures.
+
+Only the selected source text and exact version identity go to this endpoint. No audio or chat history is sent. Text that resembles instructions is supplied as untrusted text to translate. The prompt asks for meaning-preserving translation, without correcting the English, answering questions or inventing context. This is a prompt contract; mocked tests do not establish translation quality.
+
+The client deduplicates in-flight requests per exact version, reuses successful results while the app runs, and retries failed work only after the user taps Retry. Retry keeps the same request/body. Results remain attached to the original exact version across navigation/edits. Translations are not persisted: after relaunch the next deliberate tap creates a new request. No automatic sends, backfill, durable jobs or statistics changes are introduced.
+
+The endpoint consumes the existing shared 10 new attempts/minute and 200/UTC-day budget; grammar retains its separate caps. Completed translations have their own 24-hour cache namespace. Failed calls consume quota and may incur a provider charge. Interrupted calls, cache expiry or a new request after relaunch can also incur another charge; stable retries do not promise exactly-once billing. Cache entries contain translated output and a request digest, not full source text/history/credentials. No new logging is added.
+
+Acceptance on Mac/iPhone:
+
+1. Run ConversationReplyTests and existing conversation, persistence, speech, grammar and UI regressions. The injected translator tests make no network calls.
+2. Send typed English, select its bubble and tap Chinese. Check loading, Chinese output, hiding/showing without another request, and unchanged learner text/statistics. Repeat in Grading Mode: controls should be English and the translation Chinese.
+3. Send a real recording, wait for local transcription, then translate it. Compare the translation with the displayed transcript; replay the original audio. Audio-only/failed transcription must not request a translation.
+4. Edit text or commit a replacement recording. The new version must have no inherited translation; requesting one must use the new exact text/transcript. Switch conversations or leave a draft while translation runs; a late result must not change the open conversation or draft.
+5. Disconnect networking before translation. Check the preserved message, an English error and explicit Retry translation; toggling the card must not silently retry. Restore connectivity and retry. Relaunch: history/audio should persist and translation should be requested again only by tapping Chinese.
+6. Review actual output for negation, numbers, names, ambiguous/incorrect English, fragments, mixed Chinese/English, emoji and instruction-like text. It should translate rather than silently repair, answer or continue. No live quality claim is made from the mocked suite.
+7. Check narrow phones, large Dynamic Type, VoiceOver, long translation wrapping and retry target size. Native rendering and live output remain pending acceptance in this Linux workspace.

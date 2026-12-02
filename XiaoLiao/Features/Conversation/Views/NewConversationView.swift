@@ -45,6 +45,7 @@ struct NewConversationView: View {
                             .accessibilityIdentifier("conversation.start")
                             .padding(.top, 8)
                         }
+                        practiceGuide
                     }
                     .padding(.horizontal, 28)
                     .padding(.top, geometry.size.height < 650 ? 20 : 48)
@@ -66,11 +67,33 @@ struct NewConversationView: View {
         .toolbar(.hidden, for: .navigationBar)
     }
 
+    private var practiceGuide: some View {
+        DisclosureGroup {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(strings("轻点麦克风录一段英语，试听后发送；也可以切换到键盘输入。"))
+                Text(strings("轻点伙伴回复上的播放按钮听英语，轻点「英文」查看文字。"))
+                Text(strings("轻点自己的消息，再轻点「中文」查看翻译。录音需先完成转写。"))
+                Text(strings("想让对方说简单一点？轻点「系统」，输入你的要求；这条消息不计入练习统计。"))
+                Text(strings("录音留在设备上；识别出的文字会发送给 AI，用于回复和语法分析。"))
+            }
+            .font(.subheadline)
+            .foregroundStyle(XiaoLiaoTheme.muted)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.top, 8)
+        } label: {
+            Text(strings("如何练习"))
+                .font(.subheadline.weight(.semibold))
+                .frame(minHeight: 44)
+        }
+        .tint(XiaoLiaoTheme.green)
+        .accessibilityIdentifier("conversation.practiceGuide")
+    }
+
     private var promptEditor: some View {
         VStack(spacing: 16) {
             ZStack(alignment: .topLeading) {
                 if viewModel.prompt.isEmpty {
-                    Text(strings("请提供聊天话题和对话发生的实际场景，或点击按钮生成提示。"))
+                    Text(strings("例如：我在咖啡店点单，请扮演店员，用简单的英语和我聊天。"))
                         .foregroundStyle(XiaoLiaoTheme.muted)
                         .padding(.horizontal, 5)
                         .padding(.top, 8)

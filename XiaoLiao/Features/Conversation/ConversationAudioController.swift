@@ -28,6 +28,8 @@ final class ConversationAudioController: NSObject, AVAudioRecorderDelegate, AVAu
     private(set) var reviewClip: LocalAudioClip?
     private(set) var playbackID: String?
     private(set) var playbackProgress: Double = 0
+    private(set) var playbackText: String?
+    private(set) var playbackTextSpan: ObservationTextSpan?
     private(set) var isPlaying = false
     var issue: Issue?
 
@@ -35,6 +37,7 @@ final class ConversationAudioController: NSObject, AVAudioRecorderDelegate, AVAu
     @ObservationIgnored private var player: AVAudioPlayer?
     @ObservationIgnored private var speechSynthesizer: AVSpeechSynthesizer?
     @ObservationIgnored private var speechUtterance: AVSpeechUtterance?
+    @ObservationIgnored private var playbackTranscription: Message.Transcription?
     @ObservationIgnored private var currentSegment: URL?
     @ObservationIgnored private var segments: [URL] = []
     @ObservationIgnored private var completedDuration: TimeInterval = 0
@@ -231,21 +234,26 @@ final class ConversationAudioController: NSObject, AVAudioRecorderDelegate, AVAu
         return startRecording()
     }
 
-    func togglePlayback(_ clip: LocalAudioClip, id: String) {
+    func togglePlayback(_ clip: LocalAudioClip, id: String, transcription: Message.Transcription? = nil) {
         guard recordingState == .idle || recordingState == .review else { return }
         issue = nil
         if playbackID == id, let player {
             if isPlaying {
                 player.pause()
+                updateRecordedHighlight(at: player.currentTime)
                 isPlaying = false
                 stopMeter()
                 deactivateSession()
             } else {
                 do {
                     try activatePlayback()
-                    if player.currentTime >= player.duration { player.currentTime = 0 }
+                    if player.currentTime >= player.duration {
+                        player.currentTime = 0
+                        playbackTextSpan = nil
+                    }
                     guard player.play() else { throw AudioFailure.playback }
                     isPlaying = true
+                    updateRecordedHighlight(at: player.currentTime)
                     startMeter()
                 } catch { failPlayback() }
             }
@@ -260,6 +268,11 @@ final class ConversationAudioController: NSObject, AVAudioRecorderDelegate, AVAu
             guard newPlayer.prepareToPlay(), newPlayer.play() else { throw AudioFailure.playback }
             playbackID = id
             playbackProgress = 0
+            if let transcription, transcription.hasValidTiming(audioDuration: newPlayer.duration) {
+                playbackTranscription = transcription
+                playbackText = transcription.text
+                updateRecordedHighlight(at: newPlayer.currentTime)
+            }
             isPlaying = true
             startMeter()
         } catch { failPlayback() }
@@ -270,8 +283,8 @@ final class ConversationAudioController: NSObject, AVAudioRecorderDelegate, AVAu
     /// existing recording, navigation and interruption paths stop both sources.
     func toggleSpeech(_ text: String, id: String) {
         guard recordingState == .idle else { return }
-        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
+        // Retain exact source offsets, including leading whitespace, for synthesis callbacks.
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         issue = nil
         if playbackID == id, let speechSynthesizer, speechUtterance != nil {
             if isPlaying {
@@ -303,6 +316,7 @@ final class ConversationAudioController: NSObject, AVAudioRecorderDelegate, AVAu
             speechSynthesizer = synthesizer
             speechUtterance = utterance
             playbackID = id
+            playbackText = text
             isPlaying = true
             synthesizer.speak(utterance)
         } catch { failSpeech() }
@@ -320,6 +334,9 @@ final class ConversationAudioController: NSObject, AVAudioRecorderDelegate, AVAu
         player = nil
         playbackID = nil
         playbackProgress = 0
+        playbackText = nil
+        playbackTextSpan = nil
+        playbackTranscription = nil
         isPlaying = false
         if recordingState != .recording {
             stopMeter()
@@ -363,7 +380,7 @@ final class ConversationAudioController: NSObject, AVAudioRecorderDelegate, AVAu
         stopMeter()
         meterTask = Task { [weak self] in
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+                do { try await Task.sleep(for: .milliseconds(self?.player == nil ? 100 : 40)) } catch { return }
                 guard let self else { return }
                 refreshMeter()
             }
@@ -383,7 +400,17 @@ final class ConversationAudioController: NSObject, AVAudioRecorderDelegate, AVAu
         }
         if let player, isPlaying {
             playbackProgress = player.duration > 0 ? min(1, player.currentTime / player.duration) : 0
+            updateRecordedHighlight(at: player.currentTime)
         }
+    }
+
+    private func updateRecordedHighlight(at seconds: TimeInterval) {
+        playbackTextSpan = playbackTranscription?.textSpan(at: seconds)
+    }
+
+    func highlightedSpan(for id: String, text: String) -> ObservationTextSpan? {
+        guard playbackID == id, playbackText == text else { return nil }
+        return playbackTextSpan
     }
 
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
@@ -392,6 +419,7 @@ final class ConversationAudioController: NSObject, AVAudioRecorderDelegate, AVAu
             guard let self, let current = self.player, ObjectIdentifier(current) == identity else { return }
             isPlaying = false
             playbackProgress = flag ? 1 : 0
+            playbackTextSpan = nil
             stopMeter()
             deactivateSession()
             if !flag { failPlayback() }
@@ -415,7 +443,19 @@ final class ConversationAudioController: NSObject, AVAudioRecorderDelegate, AVAu
             speechSynthesizer = nil
             isPlaying = false
             playbackProgress = 1
+            playbackTextSpan = nil
             deactivateSession()
+        }
+    }
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, willSpeakRangeOfSpeechString characterRange: NSRange,
+                                     utterance: AVSpeechUtterance) {
+        let identity = ObjectIdentifier(utterance)
+        Task { @MainActor [weak self] in
+            guard let self, isPlaying, let current = speechUtterance,
+                  ObjectIdentifier(current) == identity, let text = playbackText,
+                  Range(characterRange, in: text) != nil, characterRange.length > 0 else { return }
+            playbackTextSpan = .init(startUTF16: characterRange.location, lengthUTF16: characterRange.length)
         }
     }
 

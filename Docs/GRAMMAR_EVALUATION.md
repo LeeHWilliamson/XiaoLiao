@@ -1,6 +1,6 @@
 # Grammar evaluation v1
 
-Authorized scope: automatically evaluate **newly submitted text-backed practice messages and each new edit**, without backfilling existing history. The existing overall grammar charts consume the saved observations. This evaluator does not add inline correction screens, vocabulary judgment, clause counting or current-conversation statistics. The later on-device speech feature queues transcripts of newly sent recordings/replacements through this same contract; old recordings remain untouched. Current dashboard presentation follows [Concept 02](../AGENTS.md#design-source-and-constraints); error explanations are always English, and ordinary controls follow Grading Mode.
+Authorized scope: automatically evaluate **newly submitted text-backed practice messages and each new edit**, without backfilling existing history. The existing overall grammar charts consume the saved observations. The current client presents its saved corrections inline beneath learner bubbles and supports current-conversation statistics. Vocabulary judgment and clause counting remain deferred. The later on-device speech feature queues transcripts of newly sent recordings/replacements through this same contract; old recordings remain untouched. Current dashboard presentation follows [Concept 02](../AGENTS.md#design-source-and-constraints); error explanations are always English, and ordinary controls follow Grading Mode.
 
 ## Deploy and try it
 
@@ -49,7 +49,7 @@ The versioned server rubric checks all five dashboard categories against the exa
 
 Applicable successes and mistakes are both stored. Uncertain outcomes are retained but excluded from correct/(correct+incorrect). No opportunity means not applicable, not a synthetic success. A complete empty evaluation is stored distinctly from a failed/missing evaluation. The percentage is accuracy on the evaluator's identified opportunities; it is not a standardized or calibrated proficiency score.
 
-Suggestions and short Chinese explanations are stored on incorrect opportunities. Correct/uncertain opportunities have no suggested correction. Confidence is deliberately nil: no uncalibrated probability is invented. These explanations are data for later feedback UI; this increment only changes the existing statistics card and plots.
+Suggestions and short Chinese explanations are stored on incorrect opportunities. Correct/uncertain opportunities have no suggested correction. Confidence is deliberately nil: no uncalibrated probability is invented. The current client also shows actionable saved corrections and explanations in an expandable card beneath the exact learner message. This presentation does not change the evaluator or statistics denominator.
 
 ## Contracts and safeguards
 
@@ -94,3 +94,23 @@ Each run requests one real evaluation and can incur one provider charge. Select 
 Executed here: native Node backend tests and source syntax checks, plus the review tool's offline `--list` path. No real grammar provider calls or live grammar deployment were made. This Linux environment cannot build SwiftUI/SwiftData or execute XCTest; build and run `GrammarEvaluationTests`, `ConversationReplyTests`, the existing persistence/statistics suites, and manual device checks on the Mac. The user previously confirmed live chat works; that does not validate this new grammar route.
 
 API references: [structured output schemas](https://developers.openai.com/api/docs/guides/structured-outputs), [evaluation practices and human review](https://developers.openai.com/api/docs/guides/evaluation-best-practices).
+
+
+## Inline grammar suggestions in the conversation
+
+The client now reuses saved evaluator results to show a collapsed **N 处语法建议 / N grammar suggestions** disclosure beneath learner practice messages. Expand it to view each original evidence excerpt, the suggested replacement and its stored explanation. Labels follow Grading Mode; English evidence/corrections and Chinese evaluator explanations remain as stored. Spoken feedback uses the exact recognized transcript while retaining the clip and playback controls.
+
+Only applicable **incorrect** findings with usable corrections appear. Correct/uncertain checks, completed empty evaluations, unavailable analysis and old manual findings with no correction do not create a card or a claim that the sentence is error-free. Invalid/no-op correction entries are not presented. Multiple findings remain independent suggestions, rather than being spliced into an invented full-sentence rewrite. The UI cannot resolve ambiguous intended meaning and never silently replaces the learner's text.
+
+This is feedback after submission and successful analysis; it does not analyze unsent drafts or live partial speech. Opening/expanding it makes no network call, queues no backfill and changes no message, setting, draft, audio or statistic. It uses existing saved history across relaunch. An edit/new recording replacement waits for its own exact version's evaluation; original evaluations still count separately under the existing policy. Grammar failures/retries remain in the statistics card. This increment needs only a client rebuild, with no additional backend deployment or secret.
+
+Mac/iPhone acceptance:
+
+1. Run GrammarEvaluationTests, ConversationReplyTests, SpeechTranscriptionTests and history/statistics/UI regressions. Added checks cover exact source spans including repeated words after emoji, filtering of uncertain/missing/invalid/no-op entries, source/revision/role exclusions, recognized-speech feedback, saved-history reopen and no backfill. The automatic evaluation/edit regression also checks visible-version feedback and unchanged history on reads.
+2. Submit a new `She go every day.` message and wait for analysis. Confirm an optional grammar disclosure appears without selecting the bubble or adding an action button. Expand it: compare `go`, `goes` and the explanation with the actual evaluation. The message remains unchanged. Actual model output can vary and needs review.
+3. Edit to `She goes every day.`. Old feedback must disappear from the latest feed row; the replacement gets its own analysis. Check correct/uncertain/empty results do not falsely appear as errors or as blanket success claims.
+4. Repeat with a newly transcribed recording and a recorded replacement. Confirm the exact transcript supplies the original excerpt and that playback/highlighting and translation still work.
+5. Switch conversations during evaluation and return; a late result must stay under its own message. Relaunch and expand saved feedback. Opening old unevaluated history must make no provider call. Network/analysis failure must preserve the message and existing explicit retry in statistics.
+6. Check both interface languages, long evidence/explanations, 320-point width, large Dynamic Type, VoiceOver expansion/reading order and Reduce Motion. Disclosure should be at least 44 points high and content should wrap without changing the bubble's original text or action policy.
+
+Native compilation, XCTest execution, actual model judgments and rendered iPhone acceptance remain unverified in this Linux workspace.

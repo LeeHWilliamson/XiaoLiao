@@ -38,10 +38,62 @@ nonisolated struct Message: Identifiable, Codable, Equatable, Sendable {
     }
 
     struct Transcription: Codable, Equatable, Sendable {
+        struct TimedSegment: Codable, Equatable, Sendable {
+            let textSpan: ObservationTextSpan
+            let startSeconds: TimeInterval
+            let endSeconds: TimeInterval
+        }
         let text: String
         /// Recognizer-provided confidence in 0...1, or nil when unavailable.
         /// This is not a pronunciation assessment.
         let confidence: Double?
+        /// Actual recognizer time codes in the saved audio, never interpolated word estimates.
+        /// Missing on older transcripts and on engines/results without timing attributes.
+        let timedSegments: [TimedSegment]?
+
+        init(text: String, confidence: Double?, timedSegments: [TimedSegment]? = nil) {
+            self.text = text
+            self.confidence = confidence
+            self.timedSegments = timedSegments
+        }
+
+        func hasValidTiming(audioDuration: TimeInterval? = nil) -> Bool {
+            guard let timedSegments else { return true }
+            var previousTextEnd = 0
+            var previousAudioEnd: TimeInterval = 0
+            for segment in timedSegments {
+                guard segment.textSpan.lengthUTF16 > 0, segment.textSpan.range(in: text) != nil,
+                      segment.textSpan.startUTF16 >= previousTextEnd,
+                      segment.startSeconds.isFinite, segment.endSeconds.isFinite,
+                      segment.startSeconds >= previousAudioEnd, segment.endSeconds > segment.startSeconds,
+                      audioDuration.map({ $0.isFinite && segment.endSeconds <= $0 + 0.1 }) ?? true else { return false }
+                previousTextEnd = segment.textSpan.startUTF16 + segment.textSpan.lengthUTF16
+                previousAudioEnd = segment.endSeconds
+            }
+            return true
+        }
+
+        func textSpan(at seconds: TimeInterval) -> ObservationTextSpan? {
+            // Callers validate timing when accepting a transcript, rather than on each playback tick.
+            guard seconds.isFinite, seconds >= 0 else { return nil }
+            return timedSegments?.first { $0.startSeconds <= seconds && seconds < $0.endSeconds }?.textSpan
+        }
+
+        func trimmingWhitespace() -> Transcription {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let range = text.range(of: trimmed), !trimmed.isEmpty else {
+                return .init(text: trimmed, confidence: confidence)
+            }
+            let leading = String(text[..<range.lowerBound]).utf16.count
+            let adjusted = timedSegments?.compactMap { segment -> TimedSegment? in
+                let start = max(0, segment.textSpan.startUTF16 - leading)
+                let end = min(trimmed.utf16.count, segment.textSpan.startUTF16 + segment.textSpan.lengthUTF16 - leading)
+                guard end > start else { return nil }
+                return .init(textSpan: .init(startUTF16: start, lengthUTF16: end - start),
+                             startSeconds: segment.startSeconds, endSeconds: segment.endSeconds)
+            }
+            return .init(text: trimmed, confidence: confidence, timedSegments: adjusted)
+        }
     }
 
     struct Generation: Codable, Equatable, Sendable {
@@ -139,5 +191,36 @@ nonisolated struct Message: Identifiable, Codable, Equatable, Sendable {
         if modality == .spoken, let transcription { return (transcription.text, .speechTranscription) }
         if case let .text(text) = content { return (text, .messageText) }
         return nil
+    }
+}
+
+/// One stable dot per displayed whitespace-delimited word, with exact UTF-16 source ranges.
+/// A recognizer/synthesizer may report part of a word or a phrase; highlight overlapping words without inventing time codes.
+nonisolated enum SpeechPlaybackText {
+    static func words(in text: String) -> [ObservationTextSpan] {
+        var result: [ObservationTextSpan] = []
+        var offset = 0
+        var wordStart: Int?
+        for character in text {
+            if character.isWhitespace {
+                if let start = wordStart {
+                    result.append(.init(startUTF16: start, lengthUTF16: offset - start))
+                    wordStart = nil
+                }
+            } else if wordStart == nil {
+                wordStart = offset
+            }
+            offset += String(character).utf16.count
+        }
+        if let start = wordStart { result.append(.init(startUTF16: start, lengthUTF16: offset - start)) }
+        return result
+    }
+
+    static func highlightedWords(in text: String, spokenRange: ObservationTextSpan?) -> [ObservationTextSpan] {
+        guard let spokenRange, spokenRange.lengthUTF16 > 0, spokenRange.range(in: text) != nil else { return [] }
+        let spokenEnd = spokenRange.startUTF16 + spokenRange.lengthUTF16
+        return words(in: text).filter {
+            $0.startUTF16 < spokenEnd && spokenRange.startUTF16 < $0.startUTF16 + $0.lengthUTF16
+        }
     }
 }

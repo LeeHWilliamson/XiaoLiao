@@ -8,6 +8,13 @@ final class ConversationViewModel {
     typealias ReplyGenerator = @Sendable (ConversationReplyRequest) async throws -> ConversationReplyResponse
     typealias GrammarEvaluator = @Sendable (GrammarEvaluationRequest) async throws -> GrammarEvaluationResponse
     typealias AudioTranscriber = @Sendable (LocalAudioClip) async throws -> Message.Transcription
+    typealias MessageTranslator = @Sendable (MessageTranslationRequest) async throws -> MessageTranslationResponse
+    struct TranslationState {
+        let request: MessageTranslationRequest
+        var isLoading = true
+        var text: String?
+        var failure: String?
+    }
     enum InputMode: Equatable { case voice, text }
     enum Detail: Equatable { case transcript, translation, playback }
 
@@ -27,6 +34,9 @@ final class ConversationViewModel {
     @ObservationIgnored private var textAnalysisJobs: [Message] = []
     @ObservationIgnored private var queuedTextMessageIDs: Set<String> = []
     @ObservationIgnored private let replyGenerator: ReplyGenerator?
+    @ObservationIgnored private let messageTranslator: MessageTranslator?
+    @ObservationIgnored private var translationTasks: [String: Task<Void, Never>] = [:]
+    private(set) var translations: [String: TranslationState] = [:]
     @ObservationIgnored private var replyTasks: [String: Task<Void, Never>] = [:]
     private(set) var generatingSessionIDs: Set<String> = []
     var replyIssue: String?
@@ -121,11 +131,13 @@ final class ConversationViewModel {
 
     init(history: [ConversationSession]? = nil, audio: ConversationAudioController? = nil,
          textAnalyzer: TextAnalyzer? = nil, replyGenerator: ReplyGenerator? = nil, grammarEvaluator: GrammarEvaluator? = nil,
-         audioTranscriber: AudioTranscriber? = nil, learningPreferences: LearningPreferencesStore? = nil) {
+         audioTranscriber: AudioTranscriber? = nil, learningPreferences: LearningPreferencesStore? = nil,
+         messageTranslator: MessageTranslator? = nil) {
         self.learningPreferences = learningPreferences ?? LearningPreferencesStore()
         self.history = history ?? MockConversation.history
         self.audio = audio ?? ConversationAudioController()
         self.replyGenerator = replyGenerator
+        self.messageTranslator = messageTranslator
         self.grammarEvaluator = grammarEvaluator
         self.audioTranscriber = audioTranscriber
         self.textAnalyzer = textAnalyzer ?? { message in
@@ -140,9 +152,10 @@ final class ConversationViewModel {
     static func persistent(directory: URL? = nil, audio: ConversationAudioController? = nil,
                            textAnalyzer: TextAnalyzer? = nil, replyGenerator: ReplyGenerator? = nil,
                            grammarEvaluator: GrammarEvaluator? = nil, audioTranscriber: AudioTranscriber? = nil,
-                           learningPreferences: LearningPreferencesStore? = nil) -> ConversationViewModel {
+                           learningPreferences: LearningPreferencesStore? = nil,
+                           messageTranslator: MessageTranslator? = nil) -> ConversationViewModel {
         let model = ConversationViewModel(history: [], audio: audio, textAnalyzer: textAnalyzer,
-                                          replyGenerator: replyGenerator, grammarEvaluator: grammarEvaluator, audioTranscriber: audioTranscriber, learningPreferences: learningPreferences)
+                                          replyGenerator: replyGenerator, grammarEvaluator: grammarEvaluator, audioTranscriber: audioTranscriber, learningPreferences: learningPreferences, messageTranslator: messageTranslator)
         model.storageDirectory = directory ?? ConversationHistoryStore.defaultDirectory
         model.retryLoadingHistory()
         return model
@@ -151,9 +164,10 @@ final class ConversationViewModel {
     static func persistent(store: ConversationHistoryStore, audio: ConversationAudioController? = nil,
                            textAnalyzer: TextAnalyzer? = nil, replyGenerator: ReplyGenerator? = nil,
                            grammarEvaluator: GrammarEvaluator? = nil, audioTranscriber: AudioTranscriber? = nil,
-                           learningPreferences: LearningPreferencesStore? = nil) -> ConversationViewModel {
+                           learningPreferences: LearningPreferencesStore? = nil,
+                           messageTranslator: MessageTranslator? = nil) -> ConversationViewModel {
         let model = ConversationViewModel(history: [], audio: audio, textAnalyzer: textAnalyzer,
-                                          replyGenerator: replyGenerator, grammarEvaluator: grammarEvaluator, audioTranscriber: audioTranscriber, learningPreferences: learningPreferences)
+                                          replyGenerator: replyGenerator, grammarEvaluator: grammarEvaluator, audioTranscriber: audioTranscriber, learningPreferences: learningPreferences, messageTranslator: messageTranslator)
         model.storageDirectory = store.directory
         model.historyStore = store
         model.retryLoadingHistory()
@@ -277,7 +291,8 @@ final class ConversationViewModel {
         switch action {
         case .transcribe: return message.transcription != nil || partnerSpeechText(for: message) != nil
         case .edit: return !isSystemMessageMode && canEditMessage(message.id)
-        case .translate: return translation(for: message) != nil
+        case .translate:
+            return translation(for: message) != nil || (messageTranslator != nil && MessageTranslationRequest(message: message) != nil)
         case .play:
             return audioClip(for: message) != nil || partnerSpeechText(for: message) != nil
         case .repeatAudio: return false // Regeneration requires future service integration.
@@ -295,6 +310,7 @@ final class ConversationViewModel {
         case .translate:
             audio.stopPlayback()
             toggleDetail(.translation, for: id)
+            if details[id] == .translation { requestTranslation(for: message) }
         case .edit:
             audio.stopPlayback()
             details[id] = nil
@@ -310,7 +326,7 @@ final class ConversationViewModel {
         case .play:
             if let clip = audioClip(for: message) {
                 details[id] = .playback
-                audio.togglePlayback(clip, id: id)
+                audio.togglePlayback(clip, id: id, transcription: message.transcription)
             } else if let text = partnerSpeechText(for: message) {
                 if details[id] != .transcript { details[id] = nil }
                 audio.toggleSpeech(text, id: id)
@@ -335,6 +351,15 @@ final class ConversationViewModel {
             return translation(for: message)
         case .playback, nil:
             return nil
+        }
+    }
+
+    /// Read only the current visible version's committed analysis. Opening feedback never queues work.
+    func grammarFeedback(for message: Message) -> GrammarObservation? {
+        guard message.countsAsPractice, messages.contains(message), let source = message.statisticsText else { return nil }
+        return grammarObservations.first {
+            $0.metadata.messageID == message.id && $0.metadata.conversationID == message.conversationID
+                && $0.metadata.messageRevision == message.revision && $0.metadata.textSource == source.source
         }
     }
 
@@ -694,7 +719,51 @@ final class ConversationViewModel {
         }
     }
 
-    func translation(for message: Message) -> String? { MockConversation.translation(for: message) }
+    func translation(for message: Message) -> String? {
+        if let state = translations[message.id], state.request.matches(message) { return state.text }
+        return MockConversation.translation(for: message)
+    }
+
+    /// Retry is explicit. Hiding/reopening a failed card never starts another paid call.
+    func retryTranslation(for id: String) {
+        guard let message = messages.first(where: { $0.id == id }),
+              isAvailable(.translate, for: message), translations[id]?.failure != nil else { return }
+        requestTranslation(for: message, retry: true)
+    }
+
+    private func requestTranslation(for message: Message, retry: Bool = false) {
+        guard let messageTranslator, translationTasks[message.id] == nil,
+              MockConversation.translation(for: message) == nil,
+              let freshRequest = MessageTranslationRequest(message: message) else { return }
+        let previous = translations[message.id]
+        guard previous == nil || (retry && previous?.failure != nil) else { return }
+        let request = previous?.request ?? freshRequest
+        guard request.matches(message) else { return }
+        translations[message.id] = TranslationState(request: request)
+        translationTasks[message.id] = Task { [weak self] in
+            let result: Result<MessageTranslationResponse, Error>
+            do {
+                let response = try await messageTranslator(request)
+                try response.validate(for: request)
+                result = .success(response)
+            } catch { result = .failure(error) }
+            guard let self else { return }
+            defer { self.translationTasks[message.id] = nil }
+            // Only update presentation for the exact committed source. Never touch drafts/history/statistics.
+            guard let current = self.history.first(where: { $0.id == request.conversationID })?.messages.first(where: { $0.id == request.messageID }),
+                  request.matches(current), self.translations[message.id]?.request == request else { return }
+            switch result {
+            case let .success(response):
+                self.translations[message.id] = TranslationState(request: request, isLoading: false, text: response.text)
+            case let .failure(error):
+                self.translations[message.id] = TranslationState(request: request, isLoading: false, failure: error.localizedDescription)
+            }
+        }
+    }
+
+    func waitForPendingTranslations() async {
+        while let task = translationTasks.values.first { await task.value }
+    }
 
     func audioClip(for message: Message) -> LocalAudioClip? {
         guard let attachment = message.audioAttachment,
@@ -810,7 +879,8 @@ extension ConversationViewModel {
                 if let confidence = transcript.confidence {
                     guard confidence.isFinite, (0...1).contains(confidence) else { throw SpeechTranscriptionError.recognitionFailed }
                 }
-                saved = try completeTranscription(.init(text: text, confidence: transcript.confidence), job: job, in: session.id)
+                guard transcript.hasValidTiming(audioDuration: clip.duration) else { throw SpeechTranscriptionError.recognitionFailed }
+                saved = try completeTranscription(transcript.trimmingWhitespace(), job: job, in: session.id)
             } catch {
                 saved = failTranscription(error, job: job, in: session.id)
             }

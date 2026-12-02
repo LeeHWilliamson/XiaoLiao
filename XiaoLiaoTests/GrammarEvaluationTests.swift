@@ -41,12 +41,21 @@ final class GrammarEvaluationTests: XCTestCase {
         let original = try XCTUnwrap(model.messages.last)
         XCTAssertEqual(model.pendingGrammarCount, 1)
         await model.waitForPendingGrammarEvaluations()
+        let originalFeedback = try XCTUnwrap(model.grammarFeedback(for: original))
+        XCTAssertEqual(originalFeedback.corrections(for: original).map(\.originalText), ["go"])
+        XCTAssertEqual(originalFeedback.corrections(for: original).map(\.suggestedText), ["goes"])
+        let committed = model.history
+        _ = model.grammarFeedback(for: original) // Reading feedback is presentation only.
+        XCTAssertEqual(model.history, committed)
         model.selectMessage(original.id)
         model.perform(.edit, on: original.id)
         model.draft = "She goes every day."
         XCTAssertTrue(model.submitDraft())
         let edit = try XCTUnwrap(model.messages.last)
+        XCTAssertNil(model.grammarFeedback(for: original))
+        XCTAssertNil(model.grammarFeedback(for: edit))
         await model.waitForPendingGrammarEvaluations()
+        XCTAssertTrue(try XCTUnwrap(model.grammarFeedback(for: edit)).corrections(for: edit).isEmpty)
         XCTAssertEqual(model.grammarObservations.count, 2)
         XCTAssertEqual(Set(model.grammarObservations.map { $0.metadata.messageID }), [original.id, edit.id])
         XCTAssertEqual(model.grammarObservations.map { $0.metadata.messageRevision }, [1, 2])
@@ -409,5 +418,110 @@ private actor GrammarProbe {
         released = true
         continuation?.resume()
         continuation = nil
+    }
+}
+
+extension GrammarEvaluationTests {
+    func testInlineCorrectionsUseExactUnicodeSpansAndNeverPresentUncertainOrUnusableFindings() throws {
+        let message = Message(conversationID: UUID().uuidString, senderRole: .user, modality: .written,
+            content: .text("🐢 She go and he go."))
+        let text = try XCTUnwrap(message.statisticsText?.text)
+        let first = (text as NSString).range(of: "go")
+        let second = (text as NSString).range(of: "go", options: .backwards)
+        let category = GrammarObservation.TrackedCategory.subjectVerbAgreement.observationCategory
+        func item(_ id: String, _ range: NSRange, _ outcome: GrammarObservation.Outcome = .incorrect,
+                  _ correction: String? = "goes") -> GrammarObservation.Opportunity {
+            .init(id: id, category: category, textSpan: .init(startUTF16: range.location, lengthUTF16: range.length),
+                outcome: outcome, suggestedCorrection: correction, explanation: "主语是第三人称单数。", confidence: nil)
+        }
+        let observation = feedbackObservation(for: message, opportunities: [
+            item("second", second), item("uncertain", first, .uncertain), item("correct", first, .correct),
+            item("missing", first, .incorrect, nil), item("blank", first, .incorrect, "  "),
+            item("noop", first, .incorrect, "go"), item("outside", NSRange(location: 1000, length: 2)),
+            item("insertion", NSRange(location: first.location, length: 0)), item("first", first)
+        ])
+        let corrections = observation.corrections(for: message)
+        XCTAssertEqual(corrections.map(\.id), ["first", "second"])
+        XCTAssertEqual(corrections.map(\.originalText), ["go", "go"])
+        XCTAssertEqual(corrections.map(\.suggestedText), ["goes", "goes"])
+        XCTAssertEqual(corrections.map(\.textSpan.startUTF16), [first.location, second.location])
+        XCTAssertEqual(corrections.first?.explanation, "主语是第三人称单数。")
+        XCTAssertEqual(message.statisticsText?.text, text)
+    }
+
+    func testInlineFeedbackRejectsStaleIdentitySourceAndIneligibleMessages() {
+        let id = UUID().uuidString
+        let message = Message(conversationID: id, senderRole: .user, modality: .written, content: .text("She go."))
+        let item = GrammarObservation.Opportunity(id: "agreement", category: GrammarObservation.TrackedCategory.subjectVerbAgreement.observationCategory,
+            textSpan: .init(startUTF16: 4, lengthUTF16: 2), outcome: .incorrect,
+            suggestedCorrection: "goes", explanation: nil, confidence: nil)
+        let observation = feedbackObservation(for: message, opportunities: [item])
+        XCTAssertEqual(observation.corrections(for: message).count, 1)
+        XCTAssertTrue(feedbackObservation(for: message, opportunities: [item], revision: 2).corrections(for: message).isEmpty)
+        XCTAssertTrue(feedbackObservation(for: message, opportunities: [item], source: .speechTranscription).corrections(for: message).isEmpty)
+        XCTAssertTrue(feedbackObservation(for: message, opportunities: [item], messageID: UUID().uuidString).corrections(for: message).isEmpty)
+        for excluded in [
+            Message(id: message.id, conversationID: id, senderRole: .aiPartner, modality: .written, content: .text("She go.")),
+            Message(id: message.id, conversationID: id, senderRole: .user, purpose: .systemAssistance, modality: .written, content: .text("She go.")),
+            Message(id: message.id, conversationID: id, senderRole: .user, modality: .written, content: .text("She go."), origin: .fixture),
+            Message(id: message.id, conversationID: id, senderRole: .user, modality: .written, content: .text("She go."), origin: nil),
+            Message(id: message.id, conversationID: id, senderRole: .user, modality: .written, content: .text("She go."), status: .failed)
+        ] { XCTAssertTrue(observation.corrections(for: excluded).isEmpty) }
+        XCTAssertTrue(feedbackObservation(for: message, opportunities: []).corrections(for: message).isEmpty)
+    }
+
+    func testRecordedGrammarFeedbackUsesItsExactRecognizedTextAndRetainsClip() {
+        let message = Message(conversationID: UUID().uuidString, senderRole: .user, modality: .spoken,
+            content: .audio(.init(storageKey: UUID().uuidString + ".caf", durationSeconds: 2)),
+            transcription: .init(text: "She go.", confidence: nil))
+        let item = GrammarObservation.Opportunity(id: "agreement", category: GrammarObservation.TrackedCategory.subjectVerbAgreement.observationCategory,
+            textSpan: .init(startUTF16: 4, lengthUTF16: 2), outcome: .incorrect,
+            suggestedCorrection: "goes", explanation: "主语是第三人称单数。", confidence: nil)
+        XCTAssertTrue(feedbackObservation(for: message, opportunities: [item]).corrections(for: message).isEmpty)
+        let observation = feedbackObservation(for: message, opportunities: [item], source: .speechTranscription)
+        XCTAssertEqual(observation.corrections(for: message).first?.originalText, "go")
+        XCTAssertEqual(observation.corrections(for: message).first?.suggestedText, "goes")
+        XCTAssertNotNil(message.audioAttachment)
+        XCTAssertEqual(message.transcription?.text, "She go.")
+    }
+
+    @MainActor
+    func testReopeningSavedFeedbackDoesNotQueueBackfillOrMutateDraftsAndSettings() async throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var session = eligibleSession()
+        let message = session.messages[0]
+        let item = GrammarObservation.Opportunity(id: "agreement", category: GrammarObservation.TrackedCategory.subjectVerbAgreement.observationCategory,
+            textSpan: .init(startUTF16: 4, lengthUTF16: 2), outcome: .incorrect,
+            suggestedCorrection: "goes", explanation: "主语是第三人称单数。", confidence: nil)
+        session.grammarObservations = [feedbackObservation(for: message, opportunities: [item])]
+        let store = try ConversationHistoryStore(directory: directory)
+        _ = try store.save(session)
+        let probe = GrammarProbe()
+        let model = ConversationViewModel.persistent(store: store, textAnalyzer: { _ in nil }, grammarEvaluator: { try await probe.evaluate($0) })
+        XCTAssertTrue(model.openConversation(session.id))
+        model.draft = "Keep this draft"
+        let before = model.history
+        let settings = model.settings
+        XCTAssertEqual(model.grammarFeedback(for: message)?.corrections(for: message).first?.suggestedText, "goes")
+        await model.waitForPendingGrammarEvaluations()
+        let calls = await probe.calls
+        XCTAssertTrue(calls.isEmpty)
+        XCTAssertEqual(model.history, before)
+        XCTAssertEqual(model.draft, "Keep this draft")
+        XCTAssertEqual(model.settings, settings)
+        model.prepareNewConversation()
+        XCTAssertNil(model.grammarFeedback(for: message))
+        XCTAssertTrue(model.openConversation(session.id))
+        XCTAssertNotNil(model.grammarFeedback(for: message))
+    }
+
+    private func feedbackObservation(for message: Message, opportunities: [GrammarObservation.Opportunity],
+                                     revision: Int? = nil, source: ObservationMetadata.TextSource = .messageText,
+                                     messageID: String? = nil) -> GrammarObservation {
+        GrammarObservation(metadata: .init(id: UUID().uuidString, messageID: messageID ?? message.id,
+            conversationID: message.conversationID, messageRevision: revision ?? message.revision, textSource: source,
+            evaluatedAt: Date(), provenance: .init(method: .languageModel, evaluatorID: "test-only", evaluatorVersion: "test",
+                rubricVersion: "grammar-v1", taxonomyVersion: "grammar-five-v1"), confidence: nil), opportunities: opportunities)
     }
 }
