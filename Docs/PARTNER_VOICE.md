@@ -71,3 +71,28 @@ Provider failures never forward raw bodies or log text/keys. Backend cache neces
 6. Measure Worker and Durable Object CPU/storage with representative short/long replies before relying on free-tier operation. No deployed CPU, live provider quality, real timing accuracy, physical-device acceptance or billing behavior has been verified here.
 
 Reference: [ElevenLabs speech with original character timing](https://elevenlabs.io/docs/api-reference/text-to-speech/convert-with-timestamps), [ElevenLabs API pricing/access](https://elevenlabs.io/pricing/api), [Cloudflare CPU limits](https://developers.cloudflare.com/workers/platform/limits/).
+
+
+## When every voice fails despite available credits
+
+A speech-not-configured error means local Worker configuration failed before calling ElevenLabs. The former generic “The voice service could not generate audio” error instead meant ElevenLabs returned non-2xx, without exposing why. A funded account alone does not identify that failure.
+
+The Worker now reads only a bounded provider error body, recognizes allowlisted `detail.code` / legacy `detail.status` / `detail.type` values, and returns fixed English explanations plus upstream HTTP status and a known code. It does not forward raw messages, unknown codes, parameters, request IDs, credentials or source text. Upstream authentication failures remain HTTP 502 at our endpoint so they cannot be mistaken for revoked app/grading credentials.
+
+Deploy the latest Worker from the repository root:
+
+```sh
+npx wrangler deploy --config Backend/wrangler.jsonc
+```
+
+No app rebuild is needed for these diagnostics. On the failed message, tap **Retry voice** beneath the error. Merely tapping Play retains the existing failed state; it does not submit another provider request. Report the new fixed diagnostic text, never the API key.
+
+- `missing_permissions` / `insufficient_permissions`: check the key's Text to Speech permission and workspace access.
+- `invalid_api_key`: check that the enabled key stored in `ELEVENLABS_API_KEY` belongs to the intended account/workspace.
+- `quota_exceeded` / `insufficient_credits`: check the key/workspace's spending or credit limit as well as the account balance. Do not assume adding money is required.
+- Voice/model access codes: check selected voice IDs, key/account permissions, supported model and plan access. A missing voice variable would have failed earlier with a different configuration error.
+- Unknown errors still report upstream HTTP status with fixed troubleshooting text; no private body is exposed.
+
+Validation: all 74 mocked backend tests pass, including current/legacy error formats, permissions vs authentication, quota/voice/model/plan distinctions, bounded malformed/oversized/stream-error handling, grading-auth isolation and explicit failed-request retry. This improves diagnosis; the actual account-specific cause remains unverified until a deployed retry returns its code. No live credential was inspected and no paid request was made here.
+
+Reference: [ElevenLabs API error codes](https://elevenlabs.io/docs/eleven-api/resources/errors), [legacy error formats](https://elevenlabs.io/docs/help-center/technical/api-error-code-400-or-401).

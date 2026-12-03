@@ -688,3 +688,12 @@ Fixed partner Chinese translation eligibility: complete English Chat partner rep
 Preserved the user's intervening voice variable edits: source uses ELEVEN_LABS_VOICE_ID_MALE_AMERICAN/FEMALE_AMERICAN/MALE_BRITISH/FEMALE_BRITISH, while the key is ELEVENLABS_API_KEY. Updated mismatched test fixtures/docs and bounded a previously unbounded test wait. No server variable values or credentials were read/changed.
 
 Validation: all 71 mocked backend tests passed, including six new topic endpoint/rubric/cache/validation/auth/limit/failure cases. Added native tests for suggestion state/deduplication/validation/recent topics, edit-then-restore protection, cancellation/start navigation, same-body retry and partner translation. Localization/static whitespace checks passed. No Xcode/native tests, deployment, live provider call or physical-device quality check was performed. Deploy latest Worker and rebuild app; no new secret/binding. Follow Docs/BACKEND_SETUP.md acceptance notes.
+
+
+## ElevenLabs failure diagnostics — 2026-12-02 (source complete; deployed account diagnosis pending)
+
+User reports all four voices fail with the former generic provider rejection despite credit/re-added secrets. Verified that this error path means a non-2xx ElevenLabs response after Worker configuration, not a local missing-variable failure. Existing error text discarded the actual code, so root cause cannot yet be established from available evidence.
+
+Added bounded, allowlisted handling of current/legacy ElevenLabs error envelopes with fixed permission/authentication/quota/voice/model/plan/request/rate/outage explanations, numeric upstream HTTP status and known enum code. No raw messages/unknown codes/parameters/request IDs/text/keys are forwarded. Our HTTP status remains 502 for provider authentication failures, preserving grading credentials. No paid request, new endpoint, automatic retry, secret read or deployment performed. Worker deployment followed by existing Retry voice will expose the account-specific diagnostic without an app rebuild.
+
+Validation: all 74 mocked backend tests passed (0 failures), including 3 new error-classification/privacy/Worker-retry tests with broad table cases. Actual provider cause and live playback remain pending the deployed retry. See Docs/PARTNER_VOICE.md troubleshooting.

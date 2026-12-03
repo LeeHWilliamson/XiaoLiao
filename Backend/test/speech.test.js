@@ -212,3 +212,82 @@ test("legacy single-voice requests remain supported without accepting arbitrary 
   assert.equal(result.voice, undefined);
   assert.throws(() => validateSpeechRequest({ ...legacy, voice: "britishMale" }));
 });
+
+test("voice errors distinguish permissions, key, quota, voice, model and plan failures without exposing provider details", async () => {
+  const cases = [
+    [401, { status: "missing_permissions" }, "speech_permissions", "Text to Speech"],
+    [403, { code: "insufficient_permissions", type: "authorization_error" }, "speech_permissions", "permission"],
+    [401, { code: "invalid_api_key" }, "speech_authentication", "ELEVENLABS_API_KEY"],
+    [401, { code: "missing_api_key" }, "speech_authentication", "ELEVENLABS_API_KEY"],
+    [401, { status: "quota_exceeded" }, "speech_quota", "spending limit"],
+    [402, { code: "insufficient_credits" }, "speech_quota", "workspace"],
+    [404, { code: "voice_not_found" }, "speech_voice_access", "voice ID"],
+    [400, { code: "invalid_voice_id" }, "speech_voice_access", "not its name or URL"],
+    [403, { code: "voice_access_denied" }, "speech_voice_access", "workspace"],
+    [404, { code: "model_not_found" }, "speech_model_access", "ELEVENLABS_MODEL"],
+    [400, { code: "unsupported_model" }, "speech_model_access", "model"],
+    [403, { code: "model_access_denied" }, "speech_model_access", "model"],
+    [403, { code: "feature_not_available" }, "speech_plan_access", "credit alone"],
+    [403, { code: "subscription_required" }, "speech_plan_access", "subscription"],
+    [403, { code: "workspace_access_denied" }, "speech_permissions", "workspace"],
+    [400, { code: "invalid_parameters" }, "speech_request_rejected", "parameters"],
+    [422, { code: "invalid_output_format" }, "speech_request_rejected", "audio format"],
+    [429, { code: "rate_limit_exceeded" }, "speech_provider_busy", "rate limiting"],
+    [429, { code: "concurrent_limit_exceeded" }, "speech_provider_busy", "simultaneous"],
+    [503, { type: "service_unavailable" }, "speech_provider_busy", "temporarily unavailable"]
+  ];
+  for (const [status, detail, expected, explanation] of cases) {
+    await assert.rejects(generateSpeech(request(), env, async () => Response.json({ detail: {
+      ...detail, message: "private message text and key", request_id: "secret-request-id", param: "secret-param"
+    } }, { status })), error => {
+      assert.equal(error.status, 502); // Upstream 401 must not revoke the app's grading credential.
+      assert.equal(error.code, expected);
+      assert.ok(error.message.includes(explanation), error.message);
+      assert.ok(error.message.includes(`HTTP ${status}`));
+      assert.ok(error.message.length <= 300); // Existing iOS error decoder bound.
+      for (const secret of ["private message", "secret-request-id", "secret-param", env.ELEVENLABS_API_KEY]) assert.ok(!error.message.includes(secret));
+      return true;
+    });
+  }
+});
+
+test("unknown, malformed and oversized provider errors expose only fixed messages and numeric HTTP status", async () => {
+  const responses = [
+    Response.json({ detail: { code: "secret_api_key_value", status: "private_source", message: "private source" } }, { status: 403 }),
+    Response.json({ detail: { code: "__proto__", status: "constructor", type: "toString" } }, { status: 404 }),
+    Response.json({ detail: "private source" }, { status: 401 }),
+    new Response("private HTML body", { status: 503 }),
+    Response.json({ detail: { code: "invalid_api_key", message: "x".repeat(20_000) } }, { status: 401 }),
+    new Response(new ReadableStream({ start(controller) { controller.error(Error("private stream error")); } }), { status: 403 })
+  ];
+  for (const response of responses) {
+    await assert.rejects(generateSpeech(request(), env, async () => response), error => {
+      assert.equal(error.status, 502);
+      assert.ok(error.message.includes(`HTTP ${response.status}`));
+      for (const secret of ["private", "secret_api_key_value", "__proto__", "constructor", "toString", "x".repeat(100)]) assert.ok(!error.message.includes(secret));
+      assert.ok(error.message.length <= 300);
+      return true;
+    });
+  }
+});
+
+test("the existing Worker returns actionable safe ElevenLabs errors and explicit retry retains the request", async t => {
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    calls++;
+    return Response.json({ detail: { status: "missing_permissions", message: "private text and credentials" } }, { status: 401 });
+  });
+  const app = setup(), value = request();
+  for (let i = 0; i < 2; i++) {
+    const result = await app.send(post(value));
+    assert.equal(result.status, 502);
+    const body = await result.json();
+    assert.equal(body.error.code, "speech_permissions");
+    assert.equal(body.error.retryable, false);
+    assert.ok(body.error.message.includes("missing_permissions"));
+    assert.ok(!JSON.stringify(body).includes("private text"));
+    assert.equal(app.storage.values.has(`speech:${value.requestID}`), false);
+  }
+  assert.equal(calls, 2);
+  assert.equal(app.storage.values.get("limits").speechDayCount, 2);
+});
