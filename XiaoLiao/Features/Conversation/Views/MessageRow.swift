@@ -8,6 +8,12 @@ struct MessageRow: View {
     private var isSelected: Bool { viewModel.selectedMessageID == message.id }
     private var isPartner: Bool { message.senderRole == .aiPartner }
     private var isSpokenLearner: Bool { message.senderRole == .user && message.modality == .spoken }
+    private var isGuided: Bool { message.purpose == .guidedLearning }
+    private var accent: Color { isGuided ? XiaoLiaoTheme.systemResponse : XiaoLiaoTheme.green }
+    private var bubbleBackground: Color {
+        isGuided ? (isPartner ? XiaoLiaoTheme.systemResponse : XiaoLiaoTheme.systemRequest)
+            : isSpokenLearner ? XiaoLiaoTheme.green : XiaoLiaoTheme.surface
+    }
     private var spokenRange: ObservationTextSpan? {
         guard let sourceText else { return nil }
         return viewModel.audio.highlightedSpan(for: message.id, text: sourceText)
@@ -19,9 +25,12 @@ struct MessageRow: View {
     }
     private var showsAudio: Bool {
         if case .audio = message.content { return true }
-        return isSpokenLearner || (isPartner && message.status == .complete && sourceText?.isEmpty == false)
+        return isSpokenLearner || (!isGuided && isPartner && message.status == .complete && sourceText?.isEmpty == false)
     }
-    private var foreground: Color { isSpokenLearner ? XiaoLiaoTheme.surface : XiaoLiaoTheme.ink }
+    private var foreground: Color {
+        isGuided ? (isPartner ? XiaoLiaoTheme.surface : XiaoLiaoTheme.systemRequestText)
+            : isSpokenLearner ? XiaoLiaoTheme.surface : XiaoLiaoTheme.ink
+    }
     private var duration: String {
         if let seconds = message.audioAttachment?.durationSeconds { return strings("\(Int(seconds.rounded(.up)))秒") }
         return strings("语音")
@@ -37,9 +46,10 @@ struct MessageRow: View {
                     if isSelected { actionRail }
                 }
                 VStack(alignment: .leading, spacing: 8) {
-                    Text(isPartner ? strings("对方") : strings("我"))
+                    Text(isPartner ? strings(isGuided ? "学习助手" : "对方") : strings("我"))
                         .font(.caption).foregroundStyle(XiaoLiaoTheme.muted)
                     if showsAudio { audioBubble } else { textBubble }
+                    partnerVoiceStatus
                     detailCard
                     if let observation = viewModel.grammarFeedback(for: message) {
                         let corrections = observation.corrections(for: message)
@@ -67,15 +77,15 @@ struct MessageRow: View {
             VStack(alignment: .leading, spacing: 8) {
                 Text(isResponse ? strings("系统") : strings("对系统说"))
                     .font(.caption)
-                Text(text).font(.body)
-                    .fixedSize(horizontal: false, vertical: true)
+                SelectableMessageText(text: text, color: isResponse ? XiaoLiaoTheme.surface : XiaoLiaoTheme.systemRequestText)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityLabel("\(isResponse ? strings("小聊系统回复") : strings("我发给小聊系统的消息"))：\(text)")
             }
             .foregroundStyle(isResponse ? XiaoLiaoTheme.surface : XiaoLiaoTheme.systemRequestText)
             .padding(16)
             .frame(maxWidth: 300, alignment: .leading)
             .background(isResponse ? XiaoLiaoTheme.systemResponse : XiaoLiaoTheme.systemRequest,
                         in: RoundedRectangle(cornerRadius: 20))
-            .accessibilityLabel("\(isResponse ? strings("小聊系统回复") : strings("我发给小聊系统的消息"))：\(text)")
             .accessibilityIdentifier("message.\(message.logicalMessageID)")
             if isResponse { Spacer(minLength: 48) }
         }
@@ -89,7 +99,7 @@ struct MessageRow: View {
                     if !isSelected { viewModel.selectMessage(message.id) }
                     viewModel.perform(.play, on: message.id)
                 } label: {
-                    Image((isPlaying ? FigmaArtwork.pauseGlyph : .playGlyph).rawValue)
+                    Image((isPlaying || isLoadingVoice ? FigmaArtwork.pauseGlyph : .playGlyph).rawValue)
                         .renderingMode(.template).resizable().scaledToFit()
                         .frame(width: 18, height: 22)
                         .frame(minWidth: 44, minHeight: 44)
@@ -97,7 +107,7 @@ struct MessageRow: View {
                 .buttonStyle(.plain)
                 .disabled(!viewModel.isAvailable(.play, for: message))
                 .opacity(viewModel.isAvailable(.play, for: message) ? 1 : 0.45)
-                .accessibilityLabel(isPlaying ? strings("暂停播放") : strings("播放"))
+                .accessibilityLabel(isLoadingVoice ? strings("取消语音生成") : isPlaying ? strings("暂停播放") : strings("播放"))
                 .accessibilityIdentifier("audio.play.\(message.id)")
 
                 Button { viewModel.selectMessage(message.id) } label: {
@@ -121,12 +131,16 @@ struct MessageRow: View {
                 .accessibilityIdentifier("message.\(message.logicalMessageID)")
             }
             if (!isPartner || viewModel.details[message.id] == .transcript), let sourceText {
-                Text(highlightedCaption(sourceText)).font(.body)
-                    .onTapGesture { viewModel.selectMessage(message.id) }
-                    .fixedSize(horizontal: false, vertical: true)
+                SelectableMessageText(text: sourceText, color: foreground,
+                    highlightedWords: SpeechPlaybackText.highlightedWords(in: sourceText, spokenRange: spokenRange),
+                    highlightForeground: isGuided ? XiaoLiaoTheme.surface : isSpokenLearner ? XiaoLiaoTheme.green : XiaoLiaoTheme.surface,
+                    highlightBackground: isGuided ? XiaoLiaoTheme.systemResponse : isSpokenLearner ? XiaoLiaoTheme.paper : XiaoLiaoTheme.green,
+                    onTap: { viewModel.selectMessage(message.id) })
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityAction(named: Text(strings("显示或隐藏消息操作"))) { viewModel.selectMessage(message.id) }
                     .accessibilityIdentifier("\(isPartner ? "detail" : "caption").\(message.id)")
             }
-            if viewModel.audio.playbackID == message.id, viewModel.audioClip(for: message) != nil {
+            if viewModel.audio.playbackID == message.id, viewModel.audioClip(for: message) != nil || usesNaturalVoice {
                 ProgressView(value: viewModel.audio.playbackProgress)
                     .tint(foreground)
                     .accessibilityLabel(strings("播放"))
@@ -134,52 +148,57 @@ struct MessageRow: View {
                     .accessibilityIdentifier("playback.\(message.id)")
             }
         }
-        .foregroundStyle(isSpokenLearner ? XiaoLiaoTheme.surface : XiaoLiaoTheme.green)
+        .foregroundStyle(isGuided ? foreground : isSpokenLearner ? XiaoLiaoTheme.surface : XiaoLiaoTheme.green)
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(isSpokenLearner ? XiaoLiaoTheme.green : XiaoLiaoTheme.surface,
+        .background(bubbleBackground,
                     in: RoundedRectangle(cornerRadius: 20))
         .overlay {
             RoundedRectangle(cornerRadius: 20)
-                .strokeBorder(isSelected ? XiaoLiaoTheme.green : isSpokenLearner ? .clear : XiaoLiaoTheme.border, lineWidth: 1)
+                .strokeBorder(isSelected ? accent : isSpokenLearner ? .clear : XiaoLiaoTheme.border, lineWidth: 1)
         }
-    }
-
-    private func highlightedCaption(_ text: String) -> AttributedString {
-        var caption = AttributedString()
-        var cursor = text.startIndex
-        for span in SpeechPlaybackText.highlightedWords(in: text, spokenRange: spokenRange) {
-            guard let range = span.range(in: text) else { continue }
-            var prefix = AttributedString(String(text[cursor..<range.lowerBound]))
-            prefix.foregroundColor = foreground
-            caption.append(prefix)
-            var word = AttributedString(String(text[range]))
-            word.backgroundColor = isSpokenLearner ? XiaoLiaoTheme.paper : XiaoLiaoTheme.green
-            word.foregroundColor = isSpokenLearner ? XiaoLiaoTheme.green : XiaoLiaoTheme.surface
-            caption.append(word)
-            cursor = range.upperBound
-        }
-        var suffix = AttributedString(String(text[cursor...]))
-        suffix.foregroundColor = foreground
-        caption.append(suffix)
-        return caption
     }
 
     private var textBubble: some View {
-        Button { viewModel.selectMessage(message.id) } label: {
-            Text(sourceText ?? "")
-                .font(.body).multilineTextAlignment(.leading)
-                .fixedSize(horizontal: false, vertical: true)
-                .foregroundStyle(foreground)
-                .padding(16)
-                .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
-                .xiaoLiaoCard()
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("\(isPartner ? strings("对话伙伴的消息") : strings("我的消息"))：\(sourceText ?? "")")
-        .accessibilityValue(isSelected ? strings("已选择") : strings("未选择"))
-        .accessibilityHint(strings("轻点显示或隐藏消息操作"))
+        SelectableMessageText(text: sourceText ?? "", color: foreground,
+            highlightedWords: isGuided ? [spokenRange].compactMap { $0 } : [],
+            highlightForeground: XiaoLiaoTheme.systemResponse, highlightBackground: XiaoLiaoTheme.paper,
+            contentInsets: .init(top: 16, left: 16, bottom: 16, right: 16), minimumHeight: 52,
+            onTap: { viewModel.selectMessage(message.id) })
+        .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
+        .background(bubbleBackground, in: RoundedRectangle(cornerRadius: 20))
+        .overlay { RoundedRectangle(cornerRadius: 20).strokeBorder(isGuided && isSelected ? accent : XiaoLiaoTheme.border, lineWidth: 1) }
+        .accessibilityLabel("\(isPartner ? strings(isGuided ? "学习助手的消息" : "对话伙伴的消息") : strings("我的消息"))：\(sourceText ?? "")")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .accessibilityHint(strings("轻点显示消息操作；长按选择文字并复制"))
+        .accessibilityAction(named: Text(strings("显示或隐藏消息操作"))) { viewModel.selectMessage(message.id) }
         .accessibilityIdentifier("message.\(message.logicalMessageID)")
+    }
+
+    private var usesNaturalVoice: Bool { viewModel.audio.usesCloudSpeech && PartnerSpeechRequest(message: message, voice: viewModel.partnerVoice) != nil }
+    private var isLoadingVoice: Bool { viewModel.audio.loadingSpeechID == message.id }
+
+    @ViewBuilder
+    private var partnerVoiceStatus: some View {
+        if usesNaturalVoice {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(strings("AI 生成语音")).font(.caption).foregroundStyle(XiaoLiaoTheme.muted)
+                if isLoadingVoice {
+                    ProgressView(strings("正在准备语音…"))
+                        .accessibilityIdentifier("voice.loading.\(message.id)")
+                } else if viewModel.audio.speechRequest?.messageID == message.id, let failure = viewModel.audio.speechFailure {
+                    Text(strings.error(failure)).font(.callout).fixedSize(horizontal: false, vertical: true)
+                    HStack {
+                        Button(strings("重试语音")) { viewModel.audio.retryPartnerSpeech() }
+                            .frame(minHeight: 44).accessibilityIdentifier("voice.retry.\(message.id)")
+                        Button(strings("使用设备语音")) { viewModel.audio.useDeviceVoice() }
+                            .frame(minHeight: 44).accessibilityIdentifier("voice.device.\(message.id)")
+                    }
+                    .buttonStyle(.borderless)
+                }
+            }
+            .accessibilityElement(children: .contain)
+        }
     }
 
     private var isPlaying: Bool { viewModel.audio.playbackID == message.id && viewModel.audio.isPlaying }
@@ -195,19 +214,19 @@ struct MessageRow: View {
                         }
                         actionGlyph(action).frame(width: 20, height: 22)
                     }
-                    .foregroundStyle(XiaoLiaoTheme.green)
+                    .foregroundStyle(accent)
                     .frame(width: 64)
                     .frame(minHeight: 44)
                     .xiaoLiaoCard(cornerRadius: 16)
                     .overlay {
                         RoundedRectangle(cornerRadius: 16)
-                            .strokeBorder(isActive(action) ? XiaoLiaoTheme.green : .clear, lineWidth: 1)
+                            .strokeBorder(isActive(action) ? accent : .clear, lineWidth: 1)
                     }
                 }
                 .buttonStyle(.plain)
                 .disabled(!viewModel.isAvailable(action, for: message))
                 .opacity(viewModel.isAvailable(action, for: message) ? 1 : 0.45)
-                .accessibilityLabel(isPlaying && action == .play ? strings("暂停播放") : strings(action.label))
+                .accessibilityLabel(isLoadingVoice && action == .play ? strings("取消语音生成") : isPlaying && action == .play ? strings("暂停播放") : strings(action.label))
                 .accessibilityValue(isActive(action) ? strings("已选择") : strings("未选择"))
                 .accessibilityHint(viewModel.isAvailable(action, for: message) ? "" : strings(action == .translate
                     ? "翻译需要已发送的文字或已完成的录音转写，最多 4000 字符。"
@@ -234,7 +253,7 @@ struct MessageRow: View {
         switch action {
         case .transcribe: strings("英文")
         case .translate: strings("中文")
-        case .play: isPlaying ? strings("暂停播放") : strings("重播")
+        case .play: isLoadingVoice ? strings("取消") : isPlaying ? strings("暂停播放") : strings("重播")
         case .edit, .repeatAudio: strings(action.label)
         }
     }
@@ -243,7 +262,7 @@ struct MessageRow: View {
         (action == .transcribe && viewModel.details[message.id] == .transcript)
             || (action == .translate && viewModel.details[message.id] == .translation)
             || (action == .edit && viewModel.editingMessageID == message.id)
-            || (action == .play && isPlaying)
+            || (action == .play && (isPlaying || isLoadingVoice))
     }
 
     @ViewBuilder
@@ -252,8 +271,8 @@ struct MessageRow: View {
             VStack(alignment: .leading, spacing: 12) {
                 Text(strings("中文翻译")).font(.caption).foregroundStyle(XiaoLiaoTheme.green)
                 if let text = viewModel.detailText(for: message) {
-                    Text(text).font(.body).foregroundStyle(XiaoLiaoTheme.ink)
-                        .fixedSize(horizontal: false, vertical: true)
+                    SelectableMessageText(text: text)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     if message.origin != .fixture {
                         Text(strings("AI 翻译 · 根据这条消息生成"))
                             .font(.caption).foregroundStyle(XiaoLiaoTheme.muted)
@@ -298,22 +317,22 @@ private struct MessageGrammarFeedback: View {
                         }
                         VStack(alignment: .leading, spacing: 4) {
                             Text(strings("原文片段")).font(.caption).foregroundStyle(XiaoLiaoTheme.muted)
-                            Text(correction.originalText)
+                            SelectableMessageText(text: correction.originalText)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                                 .accessibilityIdentifier("grammar.original.\(messageID).\(correction.id)")
                         }
                         VStack(alignment: .leading, spacing: 4) {
                             Text(strings("建议修改")).font(.caption).foregroundStyle(XiaoLiaoTheme.muted)
-                            Text(correction.suggestedText)
-                                .foregroundStyle(XiaoLiaoTheme.green)
+                            SelectableMessageText(text: correction.suggestedText, color: XiaoLiaoTheme.green)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                                 .accessibilityIdentifier("grammar.suggestion.\(messageID).\(correction.id)")
                         }
                         if let explanation = correction.explanation {
-                            Text(explanation).font(.subheadline)
+                            SelectableMessageText(text: explanation, textStyle: .subheadline)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
                     .font(.body)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
                     .accessibilityElement(children: .contain)
                 }
             }

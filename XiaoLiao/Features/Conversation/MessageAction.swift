@@ -19,7 +19,8 @@ enum MessageAction: String, Identifiable {
 @MainActor
 extension Message {
     var actions: [MessageAction] {
-        guard purpose == .conversationPractice, senderRole != .system else { return [] }
+        guard purpose == .conversationPractice || purpose == .guidedLearning, senderRole != .system else { return [] }
+        if purpose == .guidedLearning && senderRole == .aiPartner { return [.play] }
         if senderRole == .aiPartner { return [.transcribe, .translate, .play] }
         return senderRole == .user ? [.translate, .play, .edit] : [.translate, .play]
     }

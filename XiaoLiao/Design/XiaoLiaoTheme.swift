@@ -20,6 +20,8 @@ enum XiaoLiaoTheme {
     static let systemRequest = Color("SystemRequest")
     static let systemResponse = Color("SystemResponse")
     static let systemRequestText = Color("SystemRequestText")
+    static let chatHistory = green.opacity(0.10)
+    static let guidedHistory = systemRequest
 
     /// Approved Concept 02: warm surfaces shared with the conversation screens.
     enum NavigationMenu {

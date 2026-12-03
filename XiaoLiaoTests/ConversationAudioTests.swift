@@ -377,3 +377,319 @@ extension ConversationAudioTests {
         XCTAssertThrowsError(try session.validate())
     }
 }
+
+extension ConversationAudioTests {
+    func testCloudVoiceRequestsAreStableAndExcludeNonpartnerAndGuidedMessages() throws {
+        let id = UUID().uuidString
+        let partner = Message(conversationID: id, senderRole: .aiPartner, modality: .written, content: .text("  tea tea. 🐢"))
+        let request = try XCTUnwrap(PartnerSpeechRequest(message: partner))
+        XCTAssertEqual(request, PartnerSpeechRequest(message: partner))
+        XCTAssertNotNil(UUID(uuidString: request.requestID))
+        XCTAssertEqual(request.text, "  tea tea. 🐢")
+        XCTAssertNotEqual(request.requestID, PartnerSpeechRequest(message: partner.edited(content: .text("Other text")))?.requestID)
+        for message in [
+            Message(conversationID: id, senderRole: .user, modality: .written, content: .text("tea")),
+            Message(conversationID: id, senderRole: .system, purpose: .systemAssistance, modality: .written, content: .text("tea")),
+            Message(conversationID: id, senderRole: .aiPartner, purpose: .guidedLearning, modality: .written, content: .text("tea")),
+            Message(conversationID: id, senderRole: .aiPartner, modality: .written, content: .text("tea"), origin: .fixture),
+            Message(conversationID: id, senderRole: .aiPartner, modality: .written, content: .text(String(repeating: "a", count: 2001)))
+        ] { XCTAssertNil(PartnerSpeechRequest(message: message)) }
+        let wire = String(decoding: try JSONEncoder().encode(request), as: UTF8.self)
+        XCTAssertFalse(wire.contains("apiKey"))
+        XCTAssertFalse(wire.contains("messages"))
+        XCTAssertFalse(wire.contains("voiceID"))
+    }
+
+    func testCloudTimingValidatesSourceIdentityBoundsAndActualClipDuration() throws {
+        let message = Message(conversationID: UUID().uuidString, senderRole: .aiPartner, modality: .written, content: .text("tea"))
+        let request = try XCTUnwrap(PartnerSpeechRequest(message: message))
+        let response = cloudVoiceResponse(request)
+        XCTAssertNoThrow(try response.validate(for: request))
+        XCTAssertNil(response.transcription.textSpan(at: 0))
+        XCTAssertEqual(response.transcription.textSpan(at: 0.03)?.startUTF16, 0)
+        XCTAssertNil(response.transcription.textSpan(at: 0.09))
+        XCTAssertFalse(response.transcription.hasValidTiming(audioDuration: .nan))
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(response)) as? [String: Any])
+        let patches: [[String: Any]] = [["text": "different"], ["messageID": UUID().uuidString], ["messageRevision": 2],
+            ["requestID": UUID().uuidString], ["speechVersion": "future"], ["audioBase64": "bad"], ["segments": []]]
+        for patch in patches {
+            let bad = try JSONDecoder().decode(PartnerSpeechResponse.self,
+                from: JSONSerialization.data(withJSONObject: object.merging(patch, uniquingKeysWith: { _, new in new })))
+            XCTAssertThrowsError(try bad.validate(for: request))
+        }
+        object["segments"] = [["textSpan": ["startUTF16": 20, "lengthUTF16": 3], "startSeconds": 0.02, "endSeconds": 0.08]]
+        let invalid = try JSONDecoder().decode(PartnerSpeechResponse.self, from: JSONSerialization.data(withJSONObject: object))
+        XCTAssertThrowsError(try invalid.validate(for: request))
+    }
+
+    @MainActor
+    func testCloudAudioCacheSurvivesRelaunchAndRecoversCorruptionWithoutTouchingHistory() async throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let clip = try makeClip(in: directory)
+        let bytes = try Data(contentsOf: clip.url)
+        let message = Message(conversationID: UUID().uuidString, senderRole: .aiPartner, modality: .written, content: .text("tea"))
+        let request = try XCTUnwrap(PartnerSpeechRequest(message: message))
+        // A playable local container exercises caching/decoding without a provider
+        // call or activating the speaker; it does not establish MP3 codec quality.
+        let response = cloudVoiceResponse(request, audio: bytes.base64EncodedString())
+        let probe = CloudVoiceProbe(response: response)
+        let cacheDirectory = directory.appendingPathComponent("Cache")
+        let cache = PartnerSpeechCache(directory: cacheDirectory)
+        let first = try await cache.response(for: request, generate: { try await probe.generate($0) })
+        XCTAssertEqual(first, response)
+        let reopened = PartnerSpeechCache(directory: cacheDirectory)
+        let second = try await reopened.response(for: request, generate: { try await probe.generate($0) })
+        XCTAssertEqual(second, response)
+        let firstCount = await probe.requests.count
+        XCTAssertEqual(firstCount, 1)
+        try Data("broken".utf8).write(to: cacheDirectory.appendingPathComponent(request.requestID + ".json"))
+        _ = try await reopened.response(for: request, generate: { try await probe.generate($0) })
+        let recoveredCount = await probe.requests.count
+        XCTAssertEqual(recoveredCount, 2)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: clip.url.path))
+    }
+
+    @MainActor
+    func testLeavingFeedCancelsCloudVoiceAndIgnoresLateBytesWithoutChangingMessages() async throws {
+        let started = expectation(description: "Voice requested")
+        let id = UUID().uuidString
+        let partner = Message(conversationID: id, senderRole: .aiPartner, modality: .written, content: .text("tea"))
+        let probe = CloudVoiceProbe(response: cloudVoiceResponse(try XCTUnwrap(PartnerSpeechRequest(message: partner))), pause: true,
+            onStart: { started.fulfill() })
+        let audio = ConversationAudioController(permissionRequest: { false }, speechGenerator: { try await probe.generate($0) })
+        let session = ConversationSession(id: id, title: "Tea", prompt: "Tea", messages: [partner], settings: .init())
+        let model = ConversationViewModel(history: [session], audio: audio)
+        XCTAssertTrue(model.openConversation(id))
+        model.selectMessage(partner.id)
+        let pending = audio.togglePartnerSpeech(try XCTUnwrap(PartnerSpeechRequest(message: partner)))
+        await fulfillment(of: [started], timeout: 2)
+        XCTAssertEqual(audio.loadingSpeechID, partner.id)
+        XCTAssertFalse(audio.isPlaying)
+        XCTAssertNil(audio.highlightedSpan(for: partner.id, text: "tea"))
+        model.leaveFeed()
+        await probe.release()
+        await pending?.value
+        let calls = await probe.requests.count
+        XCTAssertEqual(calls, 1)
+        XCTAssertNil(audio.loadingSpeechID)
+        XCTAssertNil(audio.playbackID)
+        XCTAssertNil(audio.speechFailure)
+        XCTAssertFalse(audio.isPlaying)
+        XCTAssertEqual(model.messageVersions, [partner])
+        XCTAssertEqual(model.history, [session])
+    }
+
+    @MainActor
+    func testCloudCancellationBeforeTaskStartsAndRecordingDoNotCallGenerator() async throws {
+        let partner = Message(conversationID: UUID().uuidString, senderRole: .aiPartner, modality: .written, content: .text("tea"))
+        let request = try XCTUnwrap(PartnerSpeechRequest(message: partner))
+        let probe = CloudVoiceProbe(response: cloudVoiceResponse(request))
+        let audio = ConversationAudioController(permissionRequest: { false }, speechGenerator: { try await probe.generate($0) })
+        let pending = audio.togglePartnerSpeech(request)
+        audio.stopPlayback()
+        await pending?.value
+        let permission = audio.startRecording()
+        XCTAssertNil(audio.togglePartnerSpeech(request))
+        await permission?.value
+        let calls = await probe.requests.count
+        XCTAssertEqual(calls, 0)
+        XCTAssertNil(audio.playbackID)
+        XCTAssertNil(audio.loadingSpeechID)
+    }
+
+    @MainActor
+    func testCloudFailureNeedsExplicitRetryAndStopClearsFailure() async throws {
+        let partner = Message(conversationID: UUID().uuidString, senderRole: .aiPartner, modality: .written, content: .text("tea"))
+        let request = try XCTUnwrap(PartnerSpeechRequest(message: partner))
+        let probe = CloudVoiceProbe(response: cloudVoiceResponse(request), fails: true)
+        let audio = ConversationAudioController(permissionRequest: { false }, speechGenerator: { try await probe.generate($0) })
+        let first = audio.togglePartnerSpeech(request)
+        await first?.value
+        XCTAssertNotNil(audio.speechFailure)
+        XCTAssertNil(audio.issue) // Not a send/storage/recording failure.
+        XCTAssertNil(audio.togglePartnerSpeech(request))
+        let before = await probe.requests
+        XCTAssertEqual(before, [request])
+        let retry = audio.retryPartnerSpeech()
+        await retry?.value
+        let after = await probe.requests
+        XCTAssertEqual(after, [request, request])
+        audio.interrupt()
+        XCTAssertNil(audio.speechFailure)
+        XCTAssertNil(audio.speechRequest)
+        XCTAssertNil(audio.loadingSpeechID)
+        XCTAssertFalse(audio.isPlaying)
+    }
+}
+
+private nonisolated func cloudVoiceResponse(_ request: PartnerSpeechRequest, audio: String = "SUQzBAAAAAAA") -> PartnerSpeechResponse {
+    .init(requestID: request.requestID, conversationID: request.conversationID, messageID: request.messageID,
+        messageRevision: request.messageRevision, speechVersion: request.speechVersion, voice: request.voice, text: request.text, audioBase64: audio,
+        format: "mp3", segments: [.init(textSpan: .init(startUTF16: 0, lengthUTF16: request.text.utf16.count), startSeconds: 0.02, endSeconds: 0.08)],
+        model: "test", voiceID: "test")
+}
+
+private actor CloudVoiceProbe {
+    private let response: PartnerSpeechResponse
+    private let pause: Bool
+    private let fails: Bool
+    private let onStart: @Sendable () -> Void
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var released = false
+    private(set) var requests: [PartnerSpeechRequest] = []
+    init(response: PartnerSpeechResponse, pause: Bool = false, fails: Bool = false, onStart: @escaping @Sendable () -> Void = {}) {
+        self.response = response; self.pause = pause; self.fails = fails; self.onStart = onStart
+    }
+    func generate(_ request: PartnerSpeechRequest) async throws -> PartnerSpeechResponse {
+        requests.append(request)
+        onStart()
+        if pause && !released { await withCheckedContinuation { continuation = $0 } }
+        if fails { throw ConversationReplyError.unavailable }
+        return response
+    }
+    func release() { released = true; continuation?.resume(); continuation = nil }
+}
+
+extension ConversationAudioTests {
+    func testFourVoiceChoicesHaveSeparateStableRequestsAndValidateResponseChoice() throws {
+        let message = Message(conversationID: UUID().uuidString, senderRole: .aiPartner, modality: .written, content: .text("tea"))
+        let requests = try PartnerVoice.allCases.map { try XCTUnwrap(PartnerSpeechRequest(message: message, voice: $0)) }
+        XCTAssertEqual(Set(requests.map(\.requestID)).count, 4)
+        XCTAssertEqual(requests.map(\.voice), PartnerVoice.allCases)
+        for request in requests {
+            XCTAssertEqual(request, PartnerSpeechRequest(message: message, voice: request.voice))
+            let response = cloudVoiceResponse(request)
+            XCTAssertNoThrow(try response.validate(for: request))
+            let other = try XCTUnwrap(requests.first { $0.voice != request.voice })
+            XCTAssertThrowsError(try response.validate(for: other))
+            var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(response)) as? [String: Any])
+            object["voice"] = other.voice.rawValue
+            let mislabeled = try JSONDecoder().decode(PartnerSpeechResponse.self, from: JSONSerialization.data(withJSONObject: object))
+            XCTAssertThrowsError(try mislabeled.validate(for: request))
+        }
+    }
+
+    func testLegacySessionsDefaultVoiceAndUnknownChoicesFailWithoutGuessing() throws {
+        let session = ConversationSession(id: UUID().uuidString, title: "Voice", prompt: "Tea", messages: [], settings: .init(), partnerVoice: .britishMale)
+        XCTAssertEqual(try JSONDecoder().decode(ConversationSession.self, from: JSONEncoder().encode(session)).partnerVoice, .britishMale)
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(session)) as? [String: Any])
+        object.removeValue(forKey: "partnerVoice")
+        let legacy = try JSONDecoder().decode(ConversationSession.self, from: JSONSerialization.data(withJSONObject: object))
+        XCTAssertEqual(legacy.partnerVoice, .defaultVoice)
+        object["partnerVoice"] = "ELEVENLABS_VOICE_ID_BRITISH_MALE"
+        XCTAssertThrowsError(try JSONDecoder().decode(ConversationSession.self, from: JSONSerialization.data(withJSONObject: object)))
+    }
+
+    @MainActor
+    func testVoiceSelectionPersistsPerChatAndNewChatPreferenceIndependently() throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let suite = "XiaoLiaoVoice-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let preferences = LearningPreferencesStore(defaults: defaults)
+        let model = ConversationViewModel.persistent(directory: directory, learningPreferences: preferences)
+        XCTAssertTrue(model.updatePartnerVoice(.britishMale))
+        model.prompt = "First"
+        XCTAssertTrue(model.startConversation())
+        let firstID = try XCTUnwrap(model.activeSessionID)
+        XCTAssertEqual(model.history[0].partnerVoice, .britishMale)
+        XCTAssertTrue(model.updatePartnerVoice(.americanMale))
+        model.prepareNewConversation()
+        XCTAssertEqual(model.partnerVoice, .americanMale)
+        model.prompt = "Second"
+        XCTAssertTrue(model.startConversation())
+        let secondID = try XCTUnwrap(model.activeSessionID)
+        XCTAssertTrue(model.updatePartnerVoice(.britishFemale))
+        XCTAssertTrue(model.openConversation(firstID))
+        XCTAssertEqual(model.partnerVoice, .americanMale)
+        XCTAssertEqual(preferences.partnerVoice, .britishFemale)
+        let reader = ConversationViewModel.persistent(directory: directory, learningPreferences: LearningPreferencesStore(defaults: defaults))
+        XCTAssertEqual(reader.partnerVoice, .britishFemale)
+        XCTAssertTrue(reader.openConversation(firstID))
+        XCTAssertEqual(reader.partnerVoice, .americanMale)
+        XCTAssertTrue(reader.openConversation(secondID))
+        XCTAssertEqual(reader.partnerVoice, .britishFemale)
+        reader.prepareNewConversation()
+        XCTAssertEqual(reader.partnerVoice, .britishFemale)
+    }
+
+    @MainActor
+    func testFailedVoiceSavePreservesSelectionHistoryAndDefault() throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let session = ConversationSession(id: UUID().uuidString, title: "Voice", prompt: "Tea", messages: [], settings: .init(), partnerVoice: .americanMale)
+        _ = try ConversationHistoryStore(directory: directory).save(session)
+        let preferences = LearningPreferencesStore()
+        preferences.savePartnerVoice(.britishMale)
+        let model = ConversationViewModel.persistent(store: try ConversationHistoryStore(directory: directory, allowsSave: false), learningPreferences: preferences)
+        XCTAssertTrue(model.openConversation(session.id))
+        XCTAssertFalse(model.updatePartnerVoice(.britishFemale))
+        XCTAssertEqual(model.partnerVoice, .americanMale)
+        XCTAssertEqual(preferences.partnerVoice, .britishMale)
+        XCTAssertEqual(model.history, [session])
+        XCTAssertNotNil(model.storageIssue)
+    }
+
+    @MainActor
+    func testVoiceSpecificCacheReplaysAllFourWithoutRegeneration() async throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let clip = try makeClip(in: directory)
+        let probe = VoiceChoiceCacheProbe(audio: try Data(contentsOf: clip.url).base64EncodedString())
+        let message = Message(conversationID: UUID().uuidString, senderRole: .aiPartner, modality: .written, content: .text("tea"))
+        let cacheDirectory = directory.appendingPathComponent("Cache")
+        let cache = PartnerSpeechCache(directory: cacheDirectory)
+        for voice in PartnerVoice.allCases {
+            let request = try XCTUnwrap(PartnerSpeechRequest(message: message, voice: voice))
+            let response = try await cache.response(for: request, generate: { await probe.generate($0) })
+            XCTAssertEqual(response.voice, voice)
+        }
+        let reopened = PartnerSpeechCache(directory: cacheDirectory)
+        for voice in PartnerVoice.allCases {
+            let request = try XCTUnwrap(PartnerSpeechRequest(message: message, voice: voice))
+            let response = try await reopened.response(for: request, generate: { await probe.generate($0) })
+            XCTAssertEqual(response.voice, voice)
+        }
+        let calls = await probe.requests
+        XCTAssertEqual(calls.map(\.voice), PartnerVoice.allCases)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: clip.url.path))
+    }
+
+    @MainActor
+    func testChangingVoiceCancelsOldDownloadWithoutStartingNewGeneration() async throws {
+        let started = expectation(description: "Old voice requested")
+        let id = UUID().uuidString
+        let partner = Message(conversationID: id, senderRole: .aiPartner, modality: .written, content: .text("tea"))
+        let request = try XCTUnwrap(PartnerSpeechRequest(message: partner))
+        let probe = CloudVoiceProbe(response: cloudVoiceResponse(request), pause: true, onStart: { started.fulfill() })
+        let audio = ConversationAudioController(permissionRequest: { false }, speechGenerator: { try await probe.generate($0) })
+        let session = ConversationSession(id: id, title: "Voice", prompt: "Tea", messages: [partner], settings: .init())
+        let model = ConversationViewModel(history: [session], audio: audio)
+        XCTAssertTrue(model.openConversation(id))
+        let pending = audio.togglePartnerSpeech(request)
+        await fulfillment(of: [started], timeout: 2)
+        XCTAssertTrue(model.updatePartnerVoice(.britishMale))
+        XCTAssertNil(audio.loadingSpeechID)
+        await probe.release()
+        await pending?.value
+        XCTAssertEqual(model.partnerVoice, .britishMale)
+        XCTAssertEqual(model.history[0].partnerVoice, .britishMale)
+        XCTAssertFalse(audio.isPlaying)
+        XCTAssertNil(audio.playbackID)
+        let calls = await probe.requests
+        XCTAssertEqual(calls, [request])
+        XCTAssertEqual(model.messageVersions, [partner])
+    }
+}
+
+private actor VoiceChoiceCacheProbe {
+    let audio: String
+    private(set) var requests: [PartnerSpeechRequest] = []
+    init(audio: String) { self.audio = audio }
+    func generate(_ request: PartnerSpeechRequest) -> PartnerSpeechResponse {
+        requests.append(request)
+        return cloudVoiceResponse(request, audio: audio)
+    }
+}

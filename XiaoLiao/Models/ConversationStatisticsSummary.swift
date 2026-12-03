@@ -61,7 +61,7 @@ nonisolated struct DailyStatisticsSummary: Codable, Equatable, Sendable {
 }
 
 nonisolated struct StatisticsSnapshot: Codable, Equatable, Sendable {
-    static let calculationVersion = "practice-statistics-v2"
+    static let calculationVersion = "practice-statistics-v3"
     let version: String
     let computedAt: Date
     let configuration: StatisticsConfiguration
@@ -76,4 +76,6 @@ nonisolated struct StatisticsSnapshot: Codable, Equatable, Sendable {
     let days: [DailyStatisticsSummary]
     /// All supplied history, even when the displayed statistics use a date range or conversation scope.
     let vocabularyHistory: [VocabularyHistoryEntry]
+    /// Optional for older exported snapshots. Includes excluded mistakes for transparent restoration.
+    var grammarMistakes: [GrammarMistake]? = nil
 }

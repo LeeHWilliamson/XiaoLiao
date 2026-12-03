@@ -34,7 +34,11 @@ struct XiaoLiaoApp: App {
         }
         #endif
         let service = ConversationReplyService.configured()
-        return .persistent(replyGenerator: { request in try await service.respond(to: request) },
+        let speechCache = PartnerSpeechCache(directory: URL.cachesDirectory.appendingPathComponent("XiaoLiaoPartnerSpeech-v2", isDirectory: true))
+        let audio = ConversationAudioController(speechGenerator: { request in
+            try await speechCache.response(for: request, generate: { try await service.generatePartnerSpeech($0) })
+        })
+        return .persistent(audio: audio, replyGenerator: { request in try await service.respond(to: request) },
                            grammarEvaluator: { request in try await service.evaluateGrammar(request) },
                            audioTranscriber: { clip in try await LocalSpeechTranscriber.transcribe(clip) },
                            learningPreferences: .configured(),

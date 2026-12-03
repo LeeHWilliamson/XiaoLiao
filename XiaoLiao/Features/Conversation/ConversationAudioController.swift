@@ -13,6 +13,8 @@ nonisolated struct LocalAudioClip: Equatable, Sendable {
 @MainActor
 @Observable
 final class ConversationAudioController: NSObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate, AVSpeechSynthesizerDelegate {
+    typealias SpeechGenerator = @Sendable (PartnerSpeechRequest) async throws -> PartnerSpeechResponse
+
     enum RecordingState: Equatable {
         case idle, requestingPermission, recording, processing, review
     }
@@ -32,6 +34,14 @@ final class ConversationAudioController: NSObject, AVAudioRecorderDelegate, AVAu
     private(set) var playbackTextSpan: ObservationTextSpan?
     private(set) var isPlaying = false
     var issue: Issue?
+    private(set) var loadingSpeechID: String?
+    private(set) var speechRequest: PartnerSpeechRequest?
+    private(set) var speechFailure: String?
+    @ObservationIgnored private let speechGenerator: SpeechGenerator?
+    @ObservationIgnored private var speechTask: Task<Void, Never>?
+    @ObservationIgnored private var speechGeneration = UUID()
+    @ObservationIgnored private var deviceVoiceIDs: Set<String> = []
+    var usesCloudSpeech: Bool { speechGenerator != nil }
 
     @ObservationIgnored private var recorder: AVAudioRecorder?
     @ObservationIgnored private var player: AVAudioPlayer?
@@ -55,7 +65,8 @@ final class ConversationAudioController: NSObject, AVAudioRecorderDelegate, AVAu
         return root.appendingPathComponent(UUID().uuidString, isDirectory: true)
     }()
 
-    init(directory: URL? = nil, permissionRequest: (@MainActor () async -> Bool)? = nil) {
+    init(directory: URL? = nil, permissionRequest: (@MainActor () async -> Bool)? = nil, speechGenerator: SpeechGenerator? = nil) {
+        self.speechGenerator = speechGenerator
         self.directory = directory ?? Self.runDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         self.permissionRequest = permissionRequest ?? { await AVAudioApplication.requestRecordPermission() }
         super.init()
@@ -237,28 +248,7 @@ final class ConversationAudioController: NSObject, AVAudioRecorderDelegate, AVAu
     func togglePlayback(_ clip: LocalAudioClip, id: String, transcription: Message.Transcription? = nil) {
         guard recordingState == .idle || recordingState == .review else { return }
         issue = nil
-        if playbackID == id, let player {
-            if isPlaying {
-                player.pause()
-                updateRecordedHighlight(at: player.currentTime)
-                isPlaying = false
-                stopMeter()
-                deactivateSession()
-            } else {
-                do {
-                    try activatePlayback()
-                    if player.currentTime >= player.duration {
-                        player.currentTime = 0
-                        playbackTextSpan = nil
-                    }
-                    guard player.play() else { throw AudioFailure.playback }
-                    isPlaying = true
-                    updateRecordedHighlight(at: player.currentTime)
-                    startMeter()
-                } catch { failPlayback() }
-            }
-            return
-        }
+        if toggleCurrentPlayer(id: id) { return }
         stopPlayback()
         do {
             try activatePlayback()
@@ -278,10 +268,99 @@ final class ConversationAudioController: NSObject, AVAudioRecorderDelegate, AVAu
         } catch { failPlayback() }
     }
 
+    private func toggleCurrentPlayer(id: String) -> Bool {
+        guard playbackID == id, let player else { return false }
+        if isPlaying {
+            player.pause()
+            updateRecordedHighlight(at: player.currentTime)
+            isPlaying = false
+            stopMeter()
+            deactivateSession()
+        } else {
+            do {
+                try activatePlayback()
+                if player.currentTime >= player.duration {
+                    player.currentTime = 0
+                    playbackTextSpan = nil
+                }
+                guard player.play() else { throw AudioFailure.playback }
+                isPlaying = true
+                updateRecordedHighlight(at: player.currentTime)
+                startMeter()
+            } catch { failPlayback() }
+        }
+        return true
+    }
+
+    /// Paid generation is explicit. A second tap during loading cancels playback
+    /// intent; late bytes may never start audio after navigation/recording/stop.
+    @discardableResult
+    func togglePartnerSpeech(_ request: PartnerSpeechRequest) -> Task<Void, Never>? {
+        guard recordingState == .idle, let speechGenerator else { return nil }
+        if deviceVoiceIDs.contains(request.requestID) {
+            toggleSpeech(request.text, id: request.messageID, language: request.voice.deviceLanguage)
+            return nil
+        }
+        if loadingSpeechID == request.messageID, speechRequest == request { stopPlayback(); return nil }
+        if speechRequest == request, toggleCurrentPlayer(id: request.messageID) { return nil }
+        if speechRequest == request, speechFailure != nil { return nil }
+        stopPlayback()
+        issue = nil
+        speechRequest = request
+        loadingSpeechID = request.messageID
+        let token = speechGeneration
+        let task = Task { [weak self] in
+            do {
+                try Task.checkCancellation()
+                let response = try await speechGenerator(request)
+                try response.validate(for: request)
+                guard let self, !Task.isCancelled, speechGeneration == token, recordingState == .idle,
+                      speechRequest == request else { return }
+                guard let data = Data(base64Encoded: response.audioBase64) else { throw ConversationReplyError.invalidResponse }
+                let newPlayer = try AVAudioPlayer(data: data)
+                guard response.transcription.hasValidTiming(audioDuration: newPlayer.duration) else { throw ConversationReplyError.invalidResponse }
+                try activatePlayback()
+                player = newPlayer
+                newPlayer.delegate = self
+                guard newPlayer.prepareToPlay(), newPlayer.play() else { throw AudioFailure.playback }
+                playbackID = request.messageID
+                playbackText = request.text
+                playbackTranscription = response.transcription
+                playbackProgress = 0
+                updateRecordedHighlight(at: newPlayer.currentTime)
+                loadingSpeechID = nil
+                speechTask = nil
+                isPlaying = true
+                startMeter()
+            } catch {
+                guard let self, !Task.isCancelled, speechGeneration == token, speechRequest == request else { return }
+                stopPlayback()
+                speechRequest = request
+                speechFailure = (error as? ConversationReplyError)?.localizedDescription
+                    ?? "The generated voice could not be played. Retry voice or use device voice."
+            }
+        }
+        speechTask = task
+        return task
+    }
+
+    @discardableResult
+    func retryPartnerSpeech() -> Task<Void, Never>? {
+        guard let request = speechRequest, speechFailure != nil else { return nil }
+        speechFailure = nil
+        return togglePartnerSpeech(request)
+    }
+
+    func useDeviceVoice() {
+        guard let request = speechRequest, speechFailure != nil else { return }
+        toggleSpeech(request.text, id: request.messageID, language: request.voice.deviceLanguage)
+        deviceVoiceIDs.insert(request.requestID)
+    }
+
     /// Read partner text on demand without creating an audio message or recording.
     /// Speech shares the same playback identity/session as saved clips, so the
     /// existing recording, navigation and interruption paths stop both sources.
-    func toggleSpeech(_ text: String, id: String) {
+    func toggleSpeech(_ text: String, id: String, language: String = "en-US") {
         guard recordingState == .idle else { return }
         // Retain exact source offsets, including leading whitespace, for synthesis callbacks.
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
@@ -301,8 +380,8 @@ final class ConversationAudioController: NSObject, AVAudioRecorderDelegate, AVAu
             return
         }
         stopPlayback()
-        guard let voice = AVSpeechSynthesisVoice(language: "en-US") else {
-            issue = Issue(message: "英语朗读声音暂不可用。请在系统设置的辅助功能朗读设置中检查英语声音，然后重试。")
+        guard let voice = AVSpeechSynthesisVoice(language: language) else {
+            issue = Issue(message: language == "en-US" ? "英语朗读声音暂不可用。请在系统设置的辅助功能朗读设置中检查英语声音，然后重试。" : "The Chinese speaking voice is unavailable. Check Chinese voices in the system accessibility speech settings, then retry.")
             return
         }
         do {
@@ -323,6 +402,12 @@ final class ConversationAudioController: NSObject, AVAudioRecorderDelegate, AVAu
     }
 
     func stopPlayback() {
+        speechGeneration = UUID()
+        speechTask?.cancel()
+        speechTask = nil
+        loadingSpeechID = nil
+        speechFailure = nil
+        speechRequest = nil
         // Invalidate identity before stopping; late delegate callbacks must not
         // clear a newer recording, saved-clip playback or spoken reply.
         speechUtterance = nil

@@ -12,10 +12,8 @@ struct ConversationFeedView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            ConversationHeader(title: viewModel.history.first { $0.id == viewModel.activeSessionID }?.title ?? strings("小聊"), onStatistics: {
-                isComposerFocused = false
-                onStatistics()
-            }) {
+            ConversationHeader(title: viewModel.history.first { $0.id == viewModel.activeSessionID }?.title ?? strings("小聊"),
+                subtitle: viewModel.isGuidedLearning ? strings("学习辅导 · 不计入聊天统计") : nil, onStatistics: statisticsAction) {
                 isComposerFocused = false
                 onMenu()
             }
@@ -24,6 +22,15 @@ struct ConversationFeedView: View {
                 ScrollViewReader { proxy in
                     ScrollView {
                         LazyVStack(spacing: 24) {
+                            if let context = viewModel.guidedLearningContext {
+                                DisclosureGroup(strings("关联的聊天记录")) {
+                                    SelectableMessageText(text: context).frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                .tint(XiaoLiaoTheme.systemResponse)
+                                .padding(16).xiaoLiaoCard()
+                                .padding(.horizontal, 28)
+                                .accessibilityIdentifier("conversation.learningContext")
+                            }
                             ForEach(viewModel.messages, id: \.logicalMessageID) { message in
                                 MessageRow(viewModel: viewModel, message: message)
                                     .id(message.logicalMessageID)
@@ -71,6 +78,7 @@ struct ConversationFeedView: View {
             if id != nil && viewModel.inputMode == .text { isComposerFocused = true }
         }
         .onDisappear { viewModel.leaveFeed() }
+        .onAppear { if viewModel.grammarDiscussionTargetID != nil { isComposerFocused = true } }
         .alert(strings("音频"), isPresented: Binding(
             get: { viewModel.audio.issue != nil },
             set: { if !$0 { viewModel.audio.issue = nil } }
@@ -87,9 +95,21 @@ struct ConversationFeedView: View {
         .accessibilityIdentifier("conversation.feed")
     }
 
+    private var statisticsAction: (() -> Void)? {
+        guard !viewModel.isGuidedLearning else { return nil }
+        return {
+            isComposerFocused = false
+            onStatistics()
+        }
+    }
+
     private var composer: some View {
         VStack(spacing: 16) {
             Rectangle().fill(XiaoLiaoTheme.border).frame(height: 1)
+            if viewModel.isGuidedLearning && viewModel.inputMode == .voice {
+                Text(strings("录音用于英语表达，中文问题请用键盘输入。"))
+                    .font(.caption).foregroundStyle(XiaoLiaoTheme.muted)
+            }
             if viewModel.audio.hasDraft {
                 recordingRow
                 HStack(spacing: 12) {
@@ -136,7 +156,7 @@ struct ConversationFeedView: View {
                         .frame(width: 240)
                         .frame(minHeight: 72, alignment: .leading)
                         .xiaoLiaoCard()
-                        .accessibilityLabel(viewModel.pendingTranscription != nil ? strings("正在转写英语录音") : viewModel.pendingReply?.request.kind == .system ? strings("小聊系统正在回复") : strings("对话伙伴正在回复"))
+                        .accessibilityLabel(viewModel.pendingTranscription != nil ? strings("正在转写英语录音") : viewModel.isGuidedLearning ? strings("学习助手正在回复") : viewModel.pendingReply?.request.kind == .system ? strings("小聊系统正在回复") : strings("对话伙伴正在回复"))
                         .accessibilityIdentifier("conversation.replyLoading")
                     if viewModel.pendingTranscription != nil {
                         Text(strings("正在转写英语…首次使用可能需要下载识别模型。"))
@@ -172,11 +192,13 @@ struct ConversationFeedView: View {
 
     private var voiceComposer: some View {
         HStack(alignment: .center, spacing: 12) {
-            VStack(spacing: 8) {
-                systemModeButton(size: 44)
-                Text(strings("系统")).font(.caption).foregroundStyle(XiaoLiaoTheme.muted)
+            if !viewModel.isGuidedLearning {
+                VStack(spacing: 8) {
+                    systemModeButton(size: 44)
+                    Text(strings("系统")).font(.caption).foregroundStyle(XiaoLiaoTheme.muted)
+                }
+                .frame(width: 56)
             }
-            .frame(width: 56)
             Button { viewModel.beginRecording() } label: {
                 HStack(spacing: 12) {
                     Image(systemName: "waveform.badge.microphone")
@@ -287,10 +309,10 @@ struct ConversationFeedView: View {
 
     private var textComposer: some View {
         HStack(spacing: 12) {
-            systemModeButton(size: 44)
+            if !viewModel.isGuidedLearning { systemModeButton(size: 44) }
 
             HStack(alignment: .bottom, spacing: 0) {
-                TextField(viewModel.isSystemMessageMode ? strings("向系统提问或调整对话…") : strings("输入英文消息…"), text: $viewModel.draft, axis: .vertical)
+                TextField(viewModel.isGuidedLearning ? strings("想学什么，或有什么问题？") : viewModel.isSystemMessageMode ? strings("向系统提问或调整对话…") : strings("输入英文消息…"), text: $viewModel.draft, axis: .vertical)
                     .font(.body)
                     .lineLimit(1...4)
                     .padding(10)
@@ -312,8 +334,8 @@ struct ConversationFeedView: View {
                     .padding(.trailing, 4)
                     .padding(.bottom, 4)
             }
-            .background(viewModel.isSystemMessageMode ? XiaoLiaoTheme.systemRequest : XiaoLiaoTheme.surface, in: RoundedRectangle(cornerRadius: 20))
-            .overlay { RoundedRectangle(cornerRadius: 20).strokeBorder(viewModel.isSystemMessageMode ? XiaoLiaoTheme.systemResponse : XiaoLiaoTheme.border, lineWidth: 1) }
+            .background(viewModel.isSystemMessageMode || viewModel.isGuidedLearning ? XiaoLiaoTheme.systemRequest : XiaoLiaoTheme.surface, in: RoundedRectangle(cornerRadius: 20))
+            .overlay { RoundedRectangle(cornerRadius: 20).strokeBorder(viewModel.isSystemMessageMode || viewModel.isGuidedLearning ? XiaoLiaoTheme.systemResponse : XiaoLiaoTheme.border, lineWidth: 1) }
 
             ArtworkButton(label: strings("返回语音输入"), glyph: .microphoneGlyph, size: 44,
                           isAvailable: !viewModel.isSystemMessageMode,

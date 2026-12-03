@@ -117,8 +117,8 @@ struct ContentView: View {
         NavigationStack(path: $path) {
             NewConversationView(
                 viewModel: conversation,
-                onStart: {
-                    if conversation.startConversation() {
+                onStart: { kind in
+                    if conversation.startConversation(kind: kind) {
                         path = [.conversation]
                     }
                 },
@@ -136,9 +136,9 @@ struct ContentView: View {
                     ConversationSettingsView(viewModel: conversation, onMenu: presentMenu)
                 case let .conversationStatistics(id):
                     StatisticsDashboardView(conversation: conversation, conversationID: id,
-                        onReturnToConversation: { path = [.conversation] }, onMenu: presentMenu)
+                        onReturnToConversation: { path = [.conversation] }, onDiscuss: discussGrammar, onMenu: presentMenu)
                 case .statistics:
-                    StatisticsDashboardView(conversation: conversation, onMenu: presentMenu)
+                    StatisticsDashboardView(conversation: conversation, onDiscuss: discussGrammar, onMenu: presentMenu)
                 }
             }
         }
@@ -150,6 +150,12 @@ struct ContentView: View {
         withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
             isMenuPresented = true
         }
+    }
+
+    private func discussGrammar(_ item: GrammarMistake) -> String? {
+        if let issue = conversation.prepareGrammarDiscussion(item, isEnglish: strings.isEnglish) { return issue }
+        path = [.conversation]
+        return nil
     }
 
     private func dismissMenu() {
@@ -168,7 +174,7 @@ struct ContentView: View {
     }
 
     private func showConversationStatistics() {
-        guard let id = conversation.activeSessionID else { return }
+        guard !conversation.isGuidedLearning, let id = conversation.activeSessionID else { return }
         conversation.leaveFeed()
         conversation.deselectMessage()
         path = [.conversation, .conversationStatistics(id)]

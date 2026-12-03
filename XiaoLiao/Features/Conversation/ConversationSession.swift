@@ -1,15 +1,34 @@
 import Foundation
 
+nonisolated enum ConversationKind: String, Codable, Equatable, Sendable {
+    case chat, guidedLearning
+    var title: String { self == .chat ? "英语聊天" : "学习辅导" }
+}
+
+/// Read-only provenance for a learning conversation opened from a chat finding.
+nonisolated struct GuidedLearningSource: Codable, Equatable, Sendable {
+    let conversationID: String
+    let messageID: String
+    let messageRevision: Int
+    let observationID: String
+    let category: GrammarObservation.TrackedCategory
+    let opportunityIDs: [String]
+}
+
 nonisolated struct ConversationSession: Identifiable, Equatable, Codable, Sendable {
     let id: String
     let title: String
     let prompt: String
+    let kind: ConversationKind
+    let learningSource: GuidedLearningSource?
     /// Append-only originals and edits, including superseded versions.
     var messages: [Message]
     var settings: ConversationSettings
+    var partnerVoice: PartnerVoice
     var conversationAdjustments: String?
     var explicitSettingKeys: [ConversationSettings.Key]
     var grammarObservations: [GrammarObservation] = []
+    var grammarMetricExclusions: [GrammarMetricExclusion]
     var vocabularyObservations: [VocabularyObservation] = []
     var textAnalyses: [MessageTextAnalysis] = []
     var pendingReply: PendingConversationReply?
@@ -20,15 +39,20 @@ nonisolated struct ConversationSession: Identifiable, Equatable, Codable, Sendab
          grammarObservations: [GrammarObservation] = [], vocabularyObservations: [VocabularyObservation] = [],
          textAnalyses: [MessageTextAnalysis] = [], pendingReply: PendingConversationReply? = nil,
          grammarEvaluationJobs: [GrammarEvaluationJob] = [], pendingTranscription: SpeechTranscriptionJob? = nil, conversationAdjustments: String? = nil,
-         explicitSettingKeys: [ConversationSettings.Key] = []) {
+         explicitSettingKeys: [ConversationSettings.Key] = [], grammarMetricExclusions: [GrammarMetricExclusion] = [],
+         kind: ConversationKind = .chat, learningSource: GuidedLearningSource? = nil, partnerVoice: PartnerVoice = .defaultVoice) {
         self.id = id
         self.title = title
         self.prompt = prompt
+        self.kind = kind
+        self.learningSource = learningSource
         self.messages = messages
         self.settings = settings
+        self.partnerVoice = partnerVoice
         self.conversationAdjustments = conversationAdjustments
         self.explicitSettingKeys = explicitSettingKeys
         self.grammarObservations = grammarObservations
+        self.grammarMetricExclusions = grammarMetricExclusions
         self.vocabularyObservations = vocabularyObservations
         self.textAnalyses = textAnalyses
         self.pendingReply = pendingReply
@@ -37,7 +61,7 @@ nonisolated struct ConversationSession: Identifiable, Equatable, Codable, Sendab
     }
 
     private enum CodingKeys: String, CodingKey {
-        case conversationAdjustments, explicitSettingKeys
+        case conversationAdjustments, explicitSettingKeys, grammarMetricExclusions, kind, learningSource, partnerVoice
         case id, title, prompt, messages, settings, grammarObservations, vocabularyObservations, textAnalyses, pendingReply, grammarEvaluationJobs, pendingTranscription
     }
 
@@ -46,13 +70,17 @@ nonisolated struct ConversationSession: Identifiable, Equatable, Codable, Sendab
         id = try values.decode(String.self, forKey: .id)
         title = try values.decode(String.self, forKey: .title)
         prompt = try values.decode(String.self, forKey: .prompt)
+        kind = try values.decodeIfPresent(ConversationKind.self, forKey: .kind) ?? .chat
+        learningSource = try values.decodeIfPresent(GuidedLearningSource.self, forKey: .learningSource)
         messages = try values.decode([Message].self, forKey: .messages)
         settings = try values.decode(ConversationSettings.self, forKey: .settings)
+        partnerVoice = try values.decodeIfPresent(PartnerVoice.self, forKey: .partnerVoice) ?? .defaultVoice
         conversationAdjustments = try values.decodeIfPresent(String.self, forKey: .conversationAdjustments)
         // Existing sessions keep their established control behavior. New sessions start with defaults only.
         explicitSettingKeys = try values.decodeIfPresent([ConversationSettings.Key].self, forKey: .explicitSettingKeys)
             ?? ConversationSettings.Key.allCases
         grammarObservations = try values.decode([GrammarObservation].self, forKey: .grammarObservations)
+        grammarMetricExclusions = try values.decodeIfPresent([GrammarMetricExclusion].self, forKey: .grammarMetricExclusions) ?? []
         vocabularyObservations = try values.decode([VocabularyObservation].self, forKey: .vocabularyObservations)
         textAnalyses = try values.decodeIfPresent([MessageTextAnalysis].self, forKey: .textAnalyses) ?? []
         pendingReply = try values.decodeIfPresent(PendingConversationReply.self, forKey: .pendingReply)
@@ -80,11 +108,23 @@ nonisolated struct ConversationSession: Identifiable, Equatable, Codable, Sendab
     enum ValidationError: Error { case invalidMessage, invalidEditChain, invalidObservation }
 
     func validate() throws {
+        if kind == .guidedLearning {
+            guard grammarObservations.isEmpty, vocabularyObservations.isEmpty, textAnalyses.isEmpty,
+                  grammarEvaluationJobs.isEmpty, grammarMetricExclusions.isEmpty else { throw ValidationError.invalidObservation }
+        }
+        if let source = learningSource {
+            guard kind == .guidedLearning, !source.conversationID.isEmpty, !source.messageID.isEmpty,
+                  source.messageRevision > 0, !source.observationID.isEmpty, !source.opportunityIDs.isEmpty,
+                  source.opportunityIDs.allSatisfy({ !$0.isEmpty }), Set(source.opportunityIDs).count == source.opportunityIDs.count else {
+                throw ValidationError.invalidMessage
+            }
+        }
         guard !id.isEmpty, (conversationAdjustments?.utf16.count ?? 0) <= 2000,
               Set(explicitSettingKeys).count == explicitSettingKeys.count else { throw ValidationError.invalidMessage }
         var records: [String: Message] = [:]
         var latest: [String: Message] = [:]
         for message in messages {
+            guard (kind == .guidedLearning) == (message.purpose == .guidedLearning) else { throw ValidationError.invalidMessage }
             guard !message.id.isEmpty, records[message.id] == nil, message.conversationID == id,
                   message.revision > 0, message.revision < Int.max,
                   message.createdAt.timeIntervalSince1970.isFinite,
@@ -131,7 +171,7 @@ nonisolated struct ConversationSession: Identifiable, Equatable, Codable, Sendab
         }
         if let job = pendingTranscription {
             guard UUID(uuidString: job.id) != nil, pendingReply == nil,
-                  let message = records[job.messageID], message.countsAsPractice,
+                  let message = records[job.messageID], message.isLearnerSubmission,
                   message.modality == .spoken, message.audioAttachment != nil,
                   message.transcription == nil, message.revision == job.messageRevision,
                   latest[message.logicalMessageID]?.id == message.id else { throw ValidationError.invalidMessage }
@@ -150,10 +190,10 @@ nonisolated struct ConversationSession: Identifiable, Equatable, Codable, Sendab
             if let target = request.replyToMessageID {
                 guard let message = records[target], message.senderRole == .user,
                       latest[message.logicalMessageID]?.id == target, request.messages.last?.id == target,
-                      request.kind == (message.purpose == .systemAssistance ? .system : .partner) else {
+                      request.kind == (kind == .guidedLearning ? .guidedLearning : message.purpose == .systemAssistance ? .system : .partner) else {
                     throw ValidationError.invalidMessage
                 }
-            } else if !messages.isEmpty || !request.messages.isEmpty || request.kind != .partner {
+            } else if !messages.isEmpty || !request.messages.isEmpty || request.kind != (kind == .guidedLearning ? .guidedLearning : .partner) {
                 throw ValidationError.invalidMessage
             }
         }
@@ -177,6 +217,14 @@ nonisolated struct ConversationSession: Identifiable, Equatable, Codable, Sendab
               Set(textAnalyses.map(\.id)).count == textAnalyses.count,
               Set(textAnalyses.map { $0.metadata.messageID }).count == textAnalyses.count else {
             throw ValidationError.invalidObservation
+        }
+        guard Set(grammarMetricExclusions).count == grammarMetricExclusions.count else { throw ValidationError.invalidObservation }
+        for exclusion in grammarMetricExclusions {
+            guard let observation = grammarObservations.first(where: { $0.id == exclusion.observationID }),
+                  records[observation.metadata.messageID]?.countsAsPractice == true,
+                  observation.opportunities.contains(where: { $0.id == exclusion.opportunityID && $0.outcome == .incorrect }) else {
+                throw ValidationError.invalidObservation
+            }
         }
         for observation in grammarObservations {
             let text = try evaluatedText(observation.metadata, records: records)

@@ -116,7 +116,7 @@ struct ConversationNavigationMenu: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Text(strings("学习进度"))
                         .font(.system(size: actionSize, weight: .semibold))
-                    Text(strings("看看你的英语进步"))
+                    Text(strings("英语聊天的学习统计"))
                         .font(.caption).foregroundStyle(Palette.progressSubtitle)
                 }
                 .foregroundStyle(Palette.text)
@@ -125,7 +125,7 @@ struct ConversationNavigationMenu: View {
                 .xiaoLiaoCard()
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(strings("学习进度，全部对话的学习统计"))
+            .accessibilityLabel(strings("学习进度，仅统计英语聊天"))
             .accessibilityIdentifier("menu.statistics")
         }
         .padding(.horizontal, 24)
@@ -154,6 +154,9 @@ struct ConversationNavigationMenu: View {
         return HStack(spacing: 0) {
             Button { onSelect(session.id) } label: {
                 VStack(alignment: .leading, spacing: 8) {
+                    Text(strings(session.kind.title))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(session.kind == .guidedLearning ? XiaoLiaoTheme.systemResponse : XiaoLiaoTheme.green)
                     Text(session.title)
                         .font(.system(size: rowSize, weight: .semibold))
                         .fixedSize(horizontal: false, vertical: true)
@@ -173,10 +176,10 @@ struct ConversationNavigationMenu: View {
             .accessibilityAddTraits(isSelected ? .isSelected : [])
             .accessibilityIdentifier("menu.session.\(session.id)")
         }
-        .background(isSelected ? Palette.selected : .clear, in: RoundedRectangle(cornerRadius: 16))
+        .background(session.kind == .guidedLearning ? XiaoLiaoTheme.guidedHistory : XiaoLiaoTheme.chatHistory, in: RoundedRectangle(cornerRadius: 16))
         .overlay {
             RoundedRectangle(cornerRadius: 16)
-                .strokeBorder(isSelected ? XiaoLiaoTheme.green : .clear, lineWidth: 1)
+                .strokeBorder(isSelected ? (session.kind == .guidedLearning ? XiaoLiaoTheme.systemResponse : XiaoLiaoTheme.green) : XiaoLiaoTheme.border, lineWidth: isSelected ? 2 : 1)
         }
     }
 

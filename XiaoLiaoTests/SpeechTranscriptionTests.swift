@@ -465,3 +465,59 @@ extension SpeechTranscriptionTests {
         XCTAssertFalse(wire.contains(".caf"))
     }
 }
+
+extension SpeechTranscriptionTests {
+    @MainActor
+    func testGuidedRecordingsAndReplacementsKeepAudioAndTranscriptsWithoutChatMetrics() async throws {
+        let root = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let directory = root.appendingPathComponent("Data", isDirectory: true)
+        let speech = SpeechProbe(texts: ["I like green tea.", "I prefer black tea."])
+        let counters = GuidedAudioCounters()
+        let model = ConversationViewModel.persistent(directory: directory, audio: ConversationAudioController(permissionRequest: { false }),
+            replyGenerator: { await speech.reply($0) }, grammarEvaluator: { try await counters.evaluate($0) },
+            audioTranscriber: { try await speech.transcribe($0) })
+        XCTAssertTrue(model.startConversation(kind: .guidedLearning))
+        await model.waitForPendingReplies()
+        let id = try XCTUnwrap(model.activeSessionID)
+        let clip = try makeClip(in: root)
+        XCTAssertTrue(model.commitRecording(clip, in: id))
+        let originalID = try XCTUnwrap(model.messages.last?.id)
+        await finish(model)
+        let original = try XCTUnwrap(model.messages.first { $0.id == originalID })
+        XCTAssertEqual(original.transcription?.text, "I like green tea.")
+        XCTAssertEqual(original.purpose, .guidedLearning)
+        XCTAssertFalse(original.countsAsPractice)
+        XCTAssertTrue(model.isAvailable(.play, for: original))
+        model.selectMessage(original.id)
+        model.perform(.edit, on: original.id)
+        model.audio.cancelDraft()
+        let replacement = try makeClip(in: root)
+        XCTAssertTrue(model.commitRecording(replacement, in: id, replacing: original.id))
+        await finish(model)
+        let edited = try XCTUnwrap(model.messages.last { $0.senderRole == .user })
+        XCTAssertEqual(edited.replacesMessageID, original.id)
+        XCTAssertEqual(edited.transcription?.text, "I prefer black tea.")
+        XCTAssertEqual(model.messageVersions.first { $0.id == original.id }, original)
+        let sessions = try ConversationHistoryStore(directory: directory).load()
+        XCTAssertEqual(sessions[0].kind, .guidedLearning)
+        XCTAssertEqual(sessions[0].messages.filter { $0.senderRole == .user }.count, 2)
+        XCTAssertTrue(sessions[0].textAnalyses.isEmpty)
+        XCTAssertTrue(sessions[0].grammarObservations.isEmpty)
+        XCTAssertTrue(sessions[0].grammarEvaluationJobs.isEmpty)
+        XCTAssertEqual(try StatisticsCalculator.snapshot(sessions: sessions).overall.practiceAttempts, 0)
+        let grammarCalls = await counters.grammarCalls
+        XCTAssertEqual(grammarCalls, 0)
+        let requests = await speech.replyRequests
+        XCTAssertTrue(requests.allSatisfy { $0.kind == .guidedLearning })
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(requests), as: UTF8.self).contains(".caf"))
+    }
+}
+
+private actor GuidedAudioCounters {
+    var grammarCalls = 0
+    func evaluate(_ request: GrammarEvaluationRequest) throws -> GrammarEvaluationResponse {
+        grammarCalls += 1
+        throw ConversationReplyError.invalidResponse
+    }
+}

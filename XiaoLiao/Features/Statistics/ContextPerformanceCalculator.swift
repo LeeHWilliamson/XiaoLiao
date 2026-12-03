@@ -4,7 +4,7 @@ import Foundation
 /// an evaluator, edits a session, or persists a result.
 nonisolated enum ContextPerformanceCalculator {
     enum ValidationError: Error { case invalidConfiguration, invalidContext, invalidMetadata, duplicateIdentity, unknownMessage }
-    static let version = "context-performance-v1"
+    static let version = "context-performance-v2"
 
     static func conversationContext(id: String, conversationID: String, tags: ContextTags,
                                     source: MessageContextAnalysis.Source, recordedAt: Date,
@@ -58,8 +58,10 @@ nonisolated enum ContextPerformanceCalculator {
         }
         var messages: [String: Message] = [:]
         var grammar: [String: GrammarObservation] = [:]
+        var exclusions: [String: Set<GrammarMetricExclusion>] = [:]
         for session in sessions {
             try session.validate()
+            exclusions[session.id] = Set(session.grammarMetricExclusions)
             for message in session.messages {
                 guard messages.updateValue(message, forKey: message.id) == nil else { throw ValidationError.duplicateIdentity }
             }
@@ -96,7 +98,7 @@ nonisolated enum ContextPerformanceCalculator {
         var evidence: [ContextualPerformanceSummary.Evidence] = []
         for message in matching {
             guard let analysis = byMessage[message.id], let observation = grammar[message.id] else { continue }
-            let opportunities = observation.opportunities.filter {
+            let opportunities = observation.metricOpportunities(excluding: exclusions[message.conversationID] ?? []).filter {
                 $0.category.categoryID == skill.categoryID &&
                     (skill.subcategoryID == nil || $0.category.subcategoryID == skill.subcategoryID)
             }

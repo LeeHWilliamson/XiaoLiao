@@ -11,7 +11,7 @@ nonisolated struct Message: Identifiable, Codable, Equatable, Sendable {
 
     /// App-level destination/purpose, not an AI provider's privileged system role.
     enum Purpose: String, Codable, Sendable {
-        case conversationPractice, systemAssistance
+        case conversationPractice, systemAssistance, guidedLearning
     }
 
     /// Original communication method; showing a transcript does not change it.
@@ -185,6 +185,11 @@ nonisolated struct Message: Identifiable, Codable, Equatable, Sendable {
 
     var countsAsPractice: Bool {
         senderRole == .user && purpose == .conversationPractice && origin == .interaction && status == .complete
+    }
+
+    var isLearnerSubmission: Bool {
+        senderRole == .user && status == .complete && origin == .interaction
+            && (purpose == .conversationPractice || purpose == .guidedLearning)
     }
 
     var statisticsText: (text: String, source: ObservationMetadata.TextSource)? {

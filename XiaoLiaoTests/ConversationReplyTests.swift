@@ -763,3 +763,180 @@ private actor TranslationGate {
     }
     func release() { continuation?.resume(); continuation = nil }
 }
+
+extension ConversationReplyTests {
+    @MainActor
+    func testGuidedLearningStartsWithoutTopicAndKeepsAllMessagesOutOfChatAnalysis() async throws {
+        let probe = GuidedLearningProbe()
+        let model = ConversationViewModel(history: [], textAnalyzer: { await probe.analyze($0) },
+            replyGenerator: { try await probe.respond($0) }, grammarEvaluator: { try await probe.evaluate($0) })
+        XCTAssertFalse(model.canStart)
+        XCTAssertTrue(model.startConversation(kind: .guidedLearning))
+        await model.waitForPendingReplies()
+        let id = try XCTUnwrap(model.activeSessionID)
+        XCTAssertEqual(model.history[0].kind, .guidedLearning)
+        model.draft = "为什么这里要用 has？"
+        XCTAssertTrue(model.submitDraft())
+        await model.waitForPendingReplies()
+        await model.waitForPendingTextAnalyses()
+        await model.waitForPendingGrammarEvaluations()
+        XCTAssertTrue(model.messages.allSatisfy { $0.purpose == .guidedLearning && !$0.countsAsPractice })
+        XCTAssertTrue(model.history[0].grammarEvaluationJobs.isEmpty)
+        XCTAssertTrue(model.history[0].textAnalyses.isEmpty)
+        model.toggleSystemMessageMode()
+        XCTAssertFalse(model.isSystemMessageMode)
+        let report = try await model.statisticsSnapshot()
+        XCTAssertEqual(report.overall.practiceAttempts, 0)
+        XCTAssertTrue(report.conversations.isEmpty)
+        XCTAssertTrue(report.vocabularyHistory.isEmpty)
+        XCTAssertThrowsError(try StatisticsCalculator.snapshot(sessions: model.history, conversationID: id))
+        let calls = await probe.requests
+        XCTAssertEqual(calls.count, 2)
+        XCTAssertTrue(calls.allSatisfy { $0.kind == .guidedLearning })
+        let grammarCalls = await probe.grammarCalls
+        let textCalls = await probe.textCalls
+        XCTAssertEqual(grammarCalls, 0)
+        XCTAssertEqual(textCalls, 0)
+        let tutor = try XCTUnwrap(model.messages.last)
+        XCTAssertTrue(model.isAvailable(.play, for: tutor)) // Eligibility only; no synthesis in this test.
+    }
+
+    @MainActor
+    func testGuidedLearningEditsRemainImmutableAndUnscored() async throws {
+        let probe = GuidedLearningProbe()
+        let model = ConversationViewModel(history: [], textAnalyzer: { await probe.analyze($0) },
+            replyGenerator: { try await probe.respond($0) }, grammarEvaluator: { try await probe.evaluate($0) })
+        XCTAssertTrue(model.startConversation(kind: .guidedLearning))
+        await model.waitForPendingReplies()
+        model.draft = "She go every day."
+        XCTAssertTrue(model.submitDraft())
+        await model.waitForPendingReplies()
+        let original = try XCTUnwrap(model.messages.last { $0.senderRole == .user })
+        model.selectMessage(original.id)
+        model.perform(.edit, on: original.id)
+        XCTAssertEqual(model.draft, "She go every day.")
+        model.draft = "She goes every day."
+        XCTAssertTrue(model.submitDraft())
+        await model.waitForPendingReplies()
+        let edit = try XCTUnwrap(model.messages.last { $0.senderRole == .user })
+        XCTAssertEqual(edit.purpose, .guidedLearning)
+        XCTAssertEqual(edit.replacesMessageID, original.id)
+        XCTAssertEqual(edit.logicalMessageID, original.logicalMessageID)
+        XCTAssertEqual(model.messageVersions.first { $0.id == original.id }, original)
+        XCTAssertFalse(model.actions(for: original).contains(.edit))
+        XCTAssertTrue(model.actions(for: edit).contains(.edit))
+        XCTAssertTrue(model.grammarObservations.isEmpty)
+        XCTAssertTrue(model.textAnalyses.isEmpty)
+        let report = try await model.statisticsSnapshot()
+        XCTAssertEqual(report.overall.practiceAttempts, 0)
+    }
+
+    func testConversationKindsRoundTripAndLegacyHistoryDefaultsToChatWithoutReclassifyingOrigins() throws {
+        let id = UUID().uuidString
+        let old = Message(conversationID: id, senderRole: .user, modality: .written, content: .text("Hello"), origin: nil)
+        let chat = ConversationSession(id: id, title: "Old", prompt: "Chat", messages: [old], settings: .init())
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(chat)) as? [String: Any])
+        object.removeValue(forKey: "kind")
+        object.removeValue(forKey: "learningSource")
+        let legacy = try JSONDecoder().decode(ConversationSession.self, from: JSONSerialization.data(withJSONObject: object))
+        XCTAssertEqual(legacy.kind, .chat)
+        XCTAssertNil(legacy.messages[0].origin)
+        let guidedMessage = Message(conversationID: id, senderRole: .user, purpose: .guidedLearning, modality: .written, content: .text("Explain has."))
+        let guided = ConversationSession(id: id, title: "Learn", prompt: "English", messages: [guidedMessage], settings: .init(), kind: .guidedLearning)
+        XCTAssertNoThrow(try guided.validate())
+        XCTAssertEqual(try JSONDecoder().decode(ConversationSession.self, from: JSONEncoder().encode(guided)), guided)
+        XCTAssertNil(GrammarEvaluationRequest(message: guidedMessage))
+        let mixed = ConversationSession(id: id, title: "Invalid", prompt: "English", messages: [old], settings: .init(), kind: .guidedLearning)
+        XCTAssertThrowsError(try mixed.validate())
+    }
+
+    @MainActor
+    func testFailedGuidedStartPreservesPreviousStateAndMakesNoRequest() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let session = ConversationSession(id: UUID().uuidString, title: "Existing", prompt: "Practice", messages: [], settings: .init())
+        _ = try ConversationHistoryStore(directory: directory).save(session)
+        let probe = GuidedLearningProbe()
+        let model = ConversationViewModel.persistent(store: try ConversationHistoryStore(directory: directory, allowsSave: false),
+            replyGenerator: { try await probe.respond($0) })
+        XCTAssertTrue(model.openConversation(session.id))
+        model.draft = "Keep my draft"
+        let before = model.history
+        XCTAssertFalse(model.startConversation(kind: .guidedLearning))
+        XCTAssertEqual(model.activeSessionID, session.id)
+        XCTAssertEqual(model.draft, "Keep my draft")
+        XCTAssertEqual(model.history, before)
+        let calls = await probe.requests
+        XCTAssertTrue(calls.isEmpty)
+    }
+
+    @MainActor
+    func testGuidedFailureAndRelaunchRetryKeepKindAndImmutableRequest() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let failing = GuidedLearningProbe(failFirst: true)
+        let writer = ConversationViewModel.persistent(directory: directory, replyGenerator: { try await failing.respond($0) })
+        XCTAssertTrue(writer.startConversation(kind: .guidedLearning))
+        await writer.waitForPendingReplies()
+        let id = try XCTUnwrap(writer.activeSessionID)
+        let pending = try XCTUnwrap(writer.pendingReply?.request)
+        XCTAssertNotNil(writer.pendingReply?.failureMessage)
+        let recovery = GuidedLearningProbe()
+        let reader = ConversationViewModel.persistent(directory: directory, replyGenerator: { try await recovery.respond($0) })
+        XCTAssertTrue(reader.openConversation(id))
+        XCTAssertTrue(reader.isGuidedLearning)
+        XCTAssertEqual(reader.pendingReply?.request, pending)
+        reader.retryReply()
+        await reader.waitForPendingReplies()
+        let calls = await recovery.requests
+        XCTAssertEqual(calls, [pending])
+        XCTAssertNil(reader.pendingReply)
+        XCTAssertTrue(reader.messages.allSatisfy { $0.purpose == .guidedLearning })
+    }
+}
+
+private actor GuidedLearningProbe {
+    var requests: [ConversationReplyRequest] = []
+    var grammarCalls = 0
+    var textCalls = 0
+    let failFirst: Bool
+    init(failFirst: Bool = false) { self.failFirst = failFirst }
+    func respond(_ request: ConversationReplyRequest) throws -> ConversationReplyResponse {
+        requests.append(request)
+        if failFirst && requests.count == 1 { throw ConversationReplyError.unavailable }
+        return .init(requestID: request.requestID, conversationID: request.conversationID, replyToMessageID: request.replyToMessageID,
+            kind: request.kind, text: "我们可以用中文讨论这个英语问题。", settings: request.settings, model: "test", promptVersion: "test",
+            conversationAdjustments: request.conversationAdjustments ?? "", explicitSettingKeys: request.explicitSettingKeys)
+    }
+    func evaluate(_ request: GrammarEvaluationRequest) throws -> GrammarEvaluationResponse {
+        grammarCalls += 1
+        throw ConversationReplyError.invalidResponse
+    }
+    func analyze(_ message: Message) -> MessageTextAnalysis? { textCalls += 1; return nil }
+}
+
+extension ConversationReplyTests {
+    @MainActor
+    func testDelayedReplyCannotOverwriteManuallySelectedPartnerVoice() async throws {
+        let started = expectation(description: "Reply in flight")
+        let probe = ReplyProbe(pauseAt: 2, onPause: { started.fulfill() })
+        defer { Task { await probe.release() } }
+        let model = makeModel(probe)
+        model.prompt = "Tea"
+        XCTAssertTrue(model.startConversation())
+        await model.waitForPendingReplies()
+        model.draft = "I like tea."
+        XCTAssertTrue(model.submitDraft())
+        await fulfillment(of: [started], timeout: 2)
+        let pending = model.pendingReply?.request
+        XCTAssertTrue(model.updatePartnerVoice(.britishFemale))
+        XCTAssertEqual(model.pendingReply?.request, pending)
+        await probe.release()
+        await model.waitForPendingReplies()
+        XCTAssertEqual(model.partnerVoice, .britishFemale)
+        XCTAssertEqual(model.history[0].partnerVoice, .britishFemale)
+        XCTAssertNil(model.pendingReply)
+        let wire = String(decoding: try JSONEncoder().encode(try XCTUnwrap(pending)), as: UTF8.self)
+        XCTAssertFalse(wire.contains("britishFemale")) // Playback choice never enters the text model request.
+    }
+}

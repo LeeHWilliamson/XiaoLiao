@@ -9,6 +9,8 @@ nonisolated enum StatisticsCalculator {
         let message: Message
         let text: MessageTextAnalysis?
         let grammar: GrammarObservation?
+        let exclusions: Set<GrammarMetricExclusion>
+        let conversationTitle: String
     }
 
     static func snapshot(sessions: [ConversationSession], configuration: StatisticsConfiguration = .init(),
@@ -20,19 +22,22 @@ nonisolated enum StatisticsCalculator {
             throw CalculationError.invalidConfiguration
         }
         guard Set(sessions.map(\.id)).count == sessions.count else { throw CalculationError.duplicateIdentity }
-        if let conversationID, !sessions.contains(where: { $0.id == conversationID }) {
+        if let conversationID, !sessions.contains(where: { $0.id == conversationID && $0.kind == .chat }) {
             throw CalculationError.unknownConversation
         }
         var attempts: [Attempt] = []
         var seenIDs = Set<String>()
         for session in sessions {
             try session.validate()
+            guard session.kind == .chat else { continue }
             let analyses = Dictionary(uniqueKeysWithValues: session.textAnalyses.map { ($0.metadata.messageID, $0) })
             let grammar = Dictionary(uniqueKeysWithValues: session.grammarObservations.map { ($0.metadata.messageID, $0) })
+            let exclusions = Set(session.grammarMetricExclusions)
             for message in session.messages {
                 guard seenIDs.insert(message.id).inserted else { throw CalculationError.duplicateIdentity }
                 guard message.countsAsPractice else { continue }
-                attempts.append(Attempt(message: message, text: analyses[message.id], grammar: grammar[message.id]))
+                attempts.append(Attempt(message: message, text: analyses[message.id], grammar: grammar[message.id],
+                    exclusions: exclusions, conversationTitle: session.title))
             }
         }
         attempts.sort { lhs, rhs in
@@ -61,7 +66,7 @@ nonisolated enum StatisticsCalculator {
         // scanning the vocabulary inventory for every conversation or day.
         let newWordsByMessage = Dictionary(grouping: history, by: \.firstMessageID).mapValues(\.count)
         let byConversation = Dictionary(grouping: selected, by: { $0.message.conversationID })
-        let conversations = try sessions.filter { conversationID == nil || $0.id == conversationID }.map { session in
+        let conversations = try sessions.filter { $0.kind == .chat && (conversationID == nil || $0.id == conversationID) }.map { session in
             ConversationStatisticsSummary(conversationID: session.id,
                 statistics: try summarize(byConversation[session.id] ?? [], configuration: configuration, newWords: newWordsByMessage))
         }
@@ -75,7 +80,14 @@ nonisolated enum StatisticsCalculator {
             configuration: configuration, timeZoneIdentifier: calendar.timeZone.identifier,
             calendarIdentifier: String(describing: calendar.identifier), interval: interval,
             overall: try summarize(selected, configuration: configuration, newWords: newWordsByMessage),
-            conversations: conversations, days: days, vocabularyHistory: history)
+            conversations: conversations, days: days, vocabularyHistory: history,
+            grammarMistakes: selected.flatMap { attempt -> [GrammarMistake] in
+                guard let grammar = attempt.grammar else { return [] }
+                return GrammarObservation.TrackedCategory.allCases.compactMap {
+                    GrammarMistake(message: attempt.message, observation: grammar, title: attempt.conversationTitle,
+                                   category: $0, exclusions: Array(attempt.exclusions))
+                }
+            })
     }
 
     /// Sliding frequency map: linear time, without recreating a set per window.
@@ -109,7 +121,7 @@ nonisolated enum StatisticsCalculator {
             clauses = addition.partialValue
         }
         let grammar = attempts.compactMap(\.grammar)
-        let opportunities = grammar.flatMap(\.opportunities)
+        let opportunities = attempts.flatMap { $0.grammar?.metricOpportunities(excluding: $0.exclusions) ?? [] }
         let metrics = GrammarObservation.TrackedCategory.allCases.map { category in
             let matching = opportunities.filter { $0.category.categoryID == category.rawValue }
             return GrammarMetricSummary(category: category, correct: matching.filter { $0.outcome == .correct }.count,

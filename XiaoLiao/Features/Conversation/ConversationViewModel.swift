@@ -98,7 +98,9 @@ final class ConversationViewModel {
     var draft = ""
     var inputMode: InputMode = .voice
     private(set) var isSystemMessageMode = false
+    private(set) var grammarDiscussionTargetID: String?
     @ObservationIgnored private var inputModeBeforeSystem: InputMode = .voice
+    private(set) var partnerVoice: PartnerVoice
     let learningPreferences: LearningPreferencesStore
     private var explicitSettingKeys: [ConversationSettings.Key] = []
     @ObservationIgnored private var selectedSettingKey: ConversationSettings.Key?
@@ -133,7 +135,9 @@ final class ConversationViewModel {
          textAnalyzer: TextAnalyzer? = nil, replyGenerator: ReplyGenerator? = nil, grammarEvaluator: GrammarEvaluator? = nil,
          audioTranscriber: AudioTranscriber? = nil, learningPreferences: LearningPreferencesStore? = nil,
          messageTranslator: MessageTranslator? = nil) {
-        self.learningPreferences = learningPreferences ?? LearningPreferencesStore()
+        let preferences = learningPreferences ?? LearningPreferencesStore()
+        self.learningPreferences = preferences
+        self.partnerVoice = preferences.partnerVoice
         self.history = history ?? MockConversation.history
         self.audio = audio ?? ConversationAudioController()
         self.replyGenerator = replyGenerator
@@ -195,6 +199,12 @@ final class ConversationViewModel {
         }
     }
 
+    var conversationKind: ConversationKind { history.first { $0.id == activeSessionID }?.kind ?? .chat }
+    var isGuidedLearning: Bool { conversationKind == .guidedLearning }
+    var guidedLearningContext: String? {
+        history.first { $0.id == activeSessionID && $0.learningSource != nil }?.prompt
+    }
+
     var canStart: Bool { !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     /// A deliberate tap on an already-selected default also overrides prose preferences.
@@ -211,23 +221,29 @@ final class ConversationViewModel {
     }
 
     @discardableResult
-    func startConversation() -> Bool {
-        guard canStart else { return false }
+    func startConversation(kind: ConversationKind = .chat) -> Bool {
+        guard kind == .guidedLearning || canStart else { return false }
+        let topic = kind == .guidedLearning && prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "英语学习答疑" : prompt
+        let title = kind == .guidedLearning && prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "学习辅导"
+            : topic == MockConversation.prompt ? "乌龟" : String(topic.trimmingCharacters(in: .whitespacesAndNewlines).prefix(12))
+        return createConversation(kind: kind, topic: topic, title: title)
+    }
+
+    private func createConversation(kind: ConversationKind, topic: String, title: String,
+                                    learningSource: GuidedLearningSource? = nil, requestGreeting: Bool = true) -> Bool {
         let sessionID = UUID().uuidString
-        var session = ConversationSession(
-            id: sessionID,
-            title: prompt == MockConversation.prompt ? "乌龟" : String(prompt.trimmingCharacters(in: .whitespacesAndNewlines).prefix(12)),
-            prompt: prompt,
-            messages: usesLiveReplies ? [] : MockConversation.messages(conversationID: sessionID, createdAt: Date()),
-            settings: settings, explicitSettingKeys: explicitSettingKeys
-        )
-        if usesLiveReplies {
+        var session = ConversationSession(id: sessionID, title: title, prompt: topic,
+            messages: usesLiveReplies || kind == .guidedLearning ? [] : MockConversation.messages(conversationID: sessionID, createdAt: Date()),
+            settings: settings, explicitSettingKeys: explicitSettingKeys, kind: kind, learningSource: learningSource, partnerVoice: partnerVoice)
+        if requestGreeting && usesLiveReplies {
             do { session.pendingReply = .init(request: try ConversationReplyRequest(session: session, overallPreferences: learningPreferences.text), failureMessage: nil) }
             catch { replyIssue = error.localizedDescription; return false }
         }
         guard let saved = persist(session) else { return false }
         activeSessionID = nil
+        prompt = topic
         messageVersions = saved.messages
+        partnerVoice = saved.partnerVoice
         explicitSettingKeys = saved.explicitSettingKeys
         grammarObservations = saved.grammarObservations
         vocabularyObservations = saved.vocabularyObservations
@@ -235,6 +251,7 @@ final class ConversationViewModel {
         resetPresentation()
         history.insert(saved, at: 0)
         activeSessionID = saved.id
+        if kind == .guidedLearning { inputMode = .text }
         launchReply(in: saved.id)
         return true
     }
@@ -254,13 +271,16 @@ final class ConversationViewModel {
         settings = session.settings
         isRestoringSettings = false
         explicitSettingKeys = session.explicitSettingKeys
+        partnerVoice = session.partnerVoice
         resetPresentation()
         activeSessionID = session.id
+        if session.kind == .guidedLearning { inputMode = .text }
         return true
     }
 
     func prepareNewConversation() {
         activeSessionID = nil
+        partnerVoice = learningPreferences.partnerVoice
         prompt = ""
         messageVersions = []
         grammarObservations = []
@@ -329,7 +349,11 @@ final class ConversationViewModel {
                 audio.togglePlayback(clip, id: id, transcription: message.transcription)
             } else if let text = partnerSpeechText(for: message) {
                 if details[id] != .transcript { details[id] = nil }
-                audio.toggleSpeech(text, id: id)
+                if audio.usesCloudSpeech, let request = PartnerSpeechRequest(message: message, voice: partnerVoice) {
+                    audio.togglePartnerSpeech(request)
+                } else {
+                    audio.toggleSpeech(text, id: id, language: message.purpose == .guidedLearning ? "zh-CN" : partnerVoice.deviceLanguage)
+                }
             }
         case .repeatAudio:
             break
@@ -337,7 +361,7 @@ final class ConversationViewModel {
     }
 
     private func partnerSpeechText(for message: Message) -> String? {
-        guard message.senderRole == .aiPartner, message.purpose == .conversationPractice,
+        guard message.senderRole == .aiPartner, (message.purpose == .conversationPractice || message.purpose == .guidedLearning),
               message.status == .complete, case let .text(text) = message.content,
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         return text
@@ -377,13 +401,14 @@ final class ConversationViewModel {
             let transcript: Message.Transcription? = original.modality == .spoken ? .init(text: text, confidence: nil) : nil
             submitted = original.edited(content: .text(text), transcription: transcript)
         } else {
-            submitted = Message(conversationID: sessionID, senderRole: .user, modality: .written,
+            submitted = Message(conversationID: sessionID, senderRole: .user, purpose: isGuidedLearning ? .guidedLearning : .conversationPractice, modality: .written,
                                 content: .text(text), replyToMessageID: lastPartnerMessageID)
         }
         updated.append(submitted)
         guard commitTurn(updated, replyingTo: submitted) else { return false }
         if let id = editingMessageID { details[id] = nil }
         audio.stopPlayback()
+        grammarDiscussionTargetID = nil
         draft = ""
         editingMessageID = nil
         selectedMessageID = nil
@@ -457,7 +482,7 @@ final class ConversationViewModel {
             submitted = original.edited(content: .audio(attachment))
         } else {
             guard editingMessageID == nil else { return false }
-            submitted = Message(conversationID: sessionID, senderRole: .user, modality: .spoken,
+            submitted = Message(conversationID: sessionID, senderRole: .user, purpose: isGuidedLearning ? .guidedLearning : .conversationPractice, modality: .spoken,
                                 content: .audio(attachment), replyToMessageID: lastPartnerMessageID)
         }
         updated.append(submitted)
@@ -500,7 +525,7 @@ final class ConversationViewModel {
     }
 
     func toggleSystemMessageMode() {
-        guard activeSessionID != nil, !audio.hasDraft, canSubmitMessage else { return }
+        guard activeSessionID != nil, !isGuidedLearning, !audio.hasDraft, canSubmitMessage else { return }
         audio.stopPlayback()
         selectedMessageID = nil
         if isSystemMessageMode {
@@ -517,6 +542,7 @@ final class ConversationViewModel {
 
     private func endSystemMessageMode() {
         isSystemMessageMode = false
+        grammarDiscussionTargetID = nil
         inputMode = inputModeBeforeSystem
     }
 
@@ -524,7 +550,7 @@ final class ConversationViewModel {
         if usesLiveReplies {
             guard let sessionID = activeSessionID else { return false }
             let request = Message(conversationID: sessionID, senderRole: .user, purpose: .systemAssistance,
-                                  modality: .written, content: .text(text))
+                                  modality: .written, content: .text(text), replyToMessageID: grammarDiscussionTargetID)
             guard commitTurn(messageVersions + [request], replyingTo: request) else { return false }
             draft = ""
             selectedMessageID = nil
@@ -538,7 +564,7 @@ final class ConversationViewModel {
         if let vocabulary = response.vocabulary { updatedSettings.vocabulary = vocabulary }
         guard let sessionID = activeSessionID else { return false }
         let request = Message(conversationID: sessionID, senderRole: .user, purpose: .systemAssistance,
-                              modality: .written, content: .text(text))
+                              modality: .written, content: .text(text), replyToMessageID: grammarDiscussionTargetID)
         let reply = Message(conversationID: sessionID, senderRole: .system, purpose: .systemAssistance,
                             modality: .written, content: .text(response.text), replyToMessageID: request.id)
         guard commitMessages(messageVersions + [request, reply], settings: updatedSettings) else { return false }
@@ -551,6 +577,22 @@ final class ConversationViewModel {
 
     private func toggleDetail(_ detail: Detail, for id: String) {
         details[id] = details[id] == detail ? nil : detail
+    }
+
+    /// Voice is playback metadata, separate from AI-controlled text settings.
+    /// Publish and remember the preference only after the session save succeeds.
+    @discardableResult
+    func updatePartnerVoice(_ voice: PartnerVoice) -> Bool {
+        if let id = activeSessionID {
+            guard let index = history.firstIndex(where: { $0.id == id }) else { return false }
+            var session = history[index]
+            session.partnerVoice = voice
+            guard commitSession(session) else { return false }
+        }
+        audio.stopPlayback()
+        partnerVoice = voice
+        learningPreferences.savePartnerVoice(voice)
+        return true
     }
 
     @discardableResult
@@ -577,6 +619,7 @@ final class ConversationViewModel {
         // Network completions belong to their own conversation, even after navigation.
         guard activeSessionID == saved.id else { return true }
         messageVersions = saved.messages
+        partnerVoice = saved.partnerVoice
         explicitSettingKeys = saved.explicitSettingKeys
         grammarObservations = saved.grammarObservations
         vocabularyObservations = saved.vocabularyObservations
@@ -593,6 +636,8 @@ final class ConversationViewModel {
     func recordGrammarObservation(_ observation: GrammarObservation) -> Bool {
         guard let index = history.firstIndex(where: { $0.id == activeSessionID }) else { return false }
         var session = history[index]
+        let replacedIDs = Set(session.grammarObservations.filter { $0.metadata.messageID == observation.metadata.messageID }.map(\.id))
+        session.grammarMetricExclusions.removeAll { replacedIDs.contains($0.observationID) }
         session.grammarObservations.removeAll { $0.metadata.messageID == observation.metadata.messageID }
         session.grammarObservations.append(observation)
         session.grammarEvaluationJobs.removeAll { $0.request.messageID == observation.metadata.messageID }
@@ -778,7 +823,7 @@ final class ConversationViewModel {
     }
 
     private var lastPartnerMessageID: String? {
-        messages.last(where: { $0.senderRole == .aiPartner && $0.purpose == .conversationPractice })?.id
+        messages.last(where: { $0.senderRole == .aiPartner && ($0.purpose == .conversationPractice || $0.purpose == .guidedLearning) })?.id
     }
 
     private func persist(_ session: ConversationSession) -> ConversationSession? {
@@ -804,12 +849,13 @@ final class ConversationViewModel {
     private func canEditMessage(_ id: String) -> Bool {
         guard canSubmitMessage, let latest = messages.last(where: { $0.senderRole == .user }),
               latest.id == id,
-              latest.purpose == .conversationPractice, latest.revision < Int.max - 1 else { return false }
+              (latest.purpose == .conversationPractice || latest.purpose == .guidedLearning), latest.revision < Int.max - 1 else { return false }
         return true
     }
 
     private func resetPresentation() {
         leaveFeed()
+        grammarDiscussionTargetID = nil
         selectedMessageID = nil
         details = [:]
         draft = ""
@@ -990,12 +1036,16 @@ extension ConversationViewModel {
         guard !session.messages.contains(where: { $0.id == request.requestID }) else { return }
         let message = Message(id: request.requestID, conversationID: session.id,
             senderRole: request.kind == .system ? .system : .aiPartner,
-            purpose: request.kind == .system ? .systemAssistance : .conversationPractice,
+            purpose: request.kind == .guidedLearning ? .guidedLearning : request.kind == .system ? .systemAssistance : .conversationPractice,
             modality: .written, content: .text(response.text), replyToMessageID: request.replyToMessageID,
             generation: .init(requestID: request.requestID, model: response.model, promptVersion: response.promptVersion))
         session.messages.append(message)
         session.pendingReply = nil
-        if request.kind == .system {
+        let target = session.messages.first { $0.id == request.replyToMessageID }
+        let isGrammarDiscussion = target?.replyToMessageID.map { linkedID in
+            session.messages.contains { $0.id == linkedID && $0.purpose == .conversationPractice && $0.senderRole == .user }
+        } ?? false
+        if request.kind == .system && !isGrammarDiscussion {
             // Lasting blue-message changes are saved with the reply, never into global preferences.
             session.conversationAdjustments = response.conversationAdjustments ?? session.conversationAdjustments
             // Preserve controls changed or newly made explicit while the request was in flight.
@@ -1142,5 +1192,77 @@ extension ConversationViewModel {
             grammarQueueIssue = "无法保存语法分析进度。消息已保留，请检查储存空间后重试分析。"
             return false
         }
+    }
+}
+
+extension ConversationViewModel {
+    private func currentMistake(_ item: GrammarMistake) -> GrammarMistake? {
+        guard let session = history.first(where: { $0.id == item.conversationID }),
+              let message = session.messages.first(where: { $0.id == item.messageID }),
+              let observation = session.grammarObservations.first(where: { $0.id == item.observationID }),
+              let current = GrammarMistake(message: message, observation: observation, title: session.title,
+                  category: item.category, exclusions: session.grammarMetricExclusions),
+              current.messageRevision == item.messageRevision, current.textSource == item.textSource,
+              current.text == item.text, current.opportunities == item.opportunities else { return nil }
+        return current
+    }
+
+    /// Save the reporting choice before changing any visible metric. Never change the AI assessment.
+    func setGrammarMistakeExcluded(_ item: GrammarMistake, excluded: Bool) -> String? {
+        guard let current = currentMistake(item), let index = history.firstIndex(where: { $0.id == current.conversationID }) else {
+            return "This grammar finding has changed. Refresh statistics and try again."
+        }
+        var session = history[index]
+        let keys = Set(current.opportunities.map { GrammarMetricExclusion(observationID: current.observationID, opportunityID: $0.id) })
+        session.grammarMetricExclusions.removeAll { keys.contains($0) }
+        if excluded { session.grammarMetricExclusions.append(contentsOf: keys.sorted { $0.opportunityID < $1.opportunityID }) }
+        do {
+            try session.validate()
+            let saved: ConversationSession
+            if storageDirectory != nil {
+                guard isStorageReady, let historyStore else { throw CocoaError(.fileWriteUnknown) }
+                saved = try historyStore.save(session)
+            } else { saved = session }
+            history[index] = saved
+            grammarStatisticsRevision += 1
+            return nil
+        } catch {
+            return "The metric change could not be saved. Your previous scores and messages are unchanged. Check storage and retry."
+        }
+    }
+
+    /// Open a reviewable, linked referee draft. A deliberate Send starts the request.
+    func prepareGrammarDiscussion(_ item: GrammarMistake, isEnglish: Bool = false) -> String? {
+        guard let current = currentMistake(item) else {
+            return "This grammar finding has changed. Refresh statistics and try again."
+        }
+        guard draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, editingMessageID == nil, !audio.hasDraft else {
+            return "Finish or clear your current draft or recording before starting a grammar discussion."
+        }
+        if activeSessionID == nil && (!prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || settings != ConversationSettings() || !explicitSettingKeys.isEmpty) {
+            return "Start or clear your unfinished new conversation before opening a grammar discussion in saved history."
+        }
+        let strings = AppStrings(isEnglish: isEnglish)
+        var lines = [strings("请帮我理解下面的语法建议。如果原意不明确，请先问我。仅讨论这条消息，不调整对话设置。"),
+            strings("原句：\n\(current.text)"), strings("语法类别：\(strings(current.category.title))")]
+        for finding in current.opportunities {
+            if let range = finding.textSpan.range(in: current.text) { lines.append(strings("原文片段：\(String(current.text[range]))")) }
+            if let suggestion = finding.suggestedCorrection { lines.append(strings("建议修改：\(suggestion)")) }
+            if let explanation = finding.explanation { lines.append(strings("分析说明：\(explanation)")) }
+        }
+        let text = lines.joined(separator: "\n\n")
+        guard text.utf16.count <= 4000 else {
+            return "This statement and its findings are too long to quote in one referee message. Copy a shorter excerpt into a Guided Learning question instead."
+        }
+        let reference = GuidedLearningSource(conversationID: current.conversationID, messageID: current.messageID,
+            messageRevision: current.messageRevision, observationID: current.observationID, category: current.category,
+            opportunityIDs: current.opportunities.map(\.id))
+        guard createConversation(kind: .guidedLearning, topic: text, title: strings("语法辅导") + " · " + strings(current.category.title),
+            learningSource: reference, requestGreeting: false) else {
+            return "The guided learning conversation could not be saved. Your previous conversation and draft are unchanged."
+        }
+        grammarDiscussionTargetID = current.messageID
+        draft = text
+        return nil
     }
 }

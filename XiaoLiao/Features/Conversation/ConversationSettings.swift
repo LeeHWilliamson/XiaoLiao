@@ -62,6 +62,7 @@ nonisolated struct ConversationSettings: Equatable, Codable, Sendable {
 final class LearningPreferencesStore {
     static let maximumLength = 2000
     private(set) var text: String
+    private(set) var partnerVoice: PartnerVoice
     @ObservationIgnored private let defaults: UserDefaults?
     @ObservationIgnored private let key: String
 
@@ -69,6 +70,7 @@ final class LearningPreferencesStore {
         self.defaults = defaults
         self.key = key
         text = defaults?.string(forKey: key) ?? ""
+        partnerVoice = defaults?.string(forKey: key + ".PartnerVoice").flatMap(PartnerVoice.init(rawValue:)) ?? .defaultVoice
     }
 
     static func configured() -> LearningPreferencesStore {
@@ -79,6 +81,11 @@ final class LearningPreferencesStore {
         }
         #endif
         return LearningPreferencesStore(defaults: .standard, key: key)
+    }
+
+    func savePartnerVoice(_ voice: PartnerVoice) {
+        defaults?.set(voice.rawValue, forKey: key + ".PartnerVoice")
+        partnerVoice = voice
     }
 
     func save(_ draft: String) throws {

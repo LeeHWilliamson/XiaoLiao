@@ -3,7 +3,7 @@ import SwiftUI
 struct NewConversationView: View {
     @Environment(\.appStrings) private var strings
     @Bindable var viewModel: ConversationViewModel
-    let onStart: () -> Void
+    let onStart: (ConversationKind) -> Void
     let onMenu: () -> Void
     @FocusState private var isPromptFocused: Bool
     @ScaledMetric(relativeTo: .largeTitle) private var titleSize: CGFloat = 44
@@ -21,17 +21,17 @@ struct NewConversationView: View {
                             Text(strings("聊聊天，\n练英语。"))
                                 .font(.system(size: titleSize, weight: .semibold))
                                 .fixedSize(horizontal: false, vertical: true)
-                            Text(strings("听一听，说一说，在对话中练习英语。"))
+                            Text(strings("用英语聊天，或用中文聊聊英语。"))
                                 .font(.subheadline)
                                 .foregroundStyle(XiaoLiaoTheme.muted)
                         }
                         VStack(alignment: .leading, spacing: 12) {
-                            Text(strings("聊天话题")).font(.headline)
+                            Text(strings("聊天或学习主题")).font(.headline)
                             promptEditor
                                 .frame(minHeight: 228)
                             Button {
                                 isPromptFocused = false
-                                onStart()
+                                onStart(.chat)
                             } label: {
                                 Text(strings("开始聊天"))
                                     .font(.headline)
@@ -44,6 +44,19 @@ struct NewConversationView: View {
                             .opacity(viewModel.canStart ? 1 : 0.45)
                             .accessibilityIdentifier("conversation.start")
                             .padding(.top, 8)
+                            Button {
+                                isPromptFocused = false
+                                onStart(.guidedLearning)
+                            } label: {
+                                Text(strings("学习辅导"))
+                                    .font(.headline).foregroundStyle(XiaoLiaoTheme.surface)
+                                    .frame(maxWidth: .infinity, minHeight: 60)
+                                    .background(XiaoLiaoTheme.systemResponse, in: RoundedRectangle(cornerRadius: 20))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("conversation.startGuidedLearning")
+                            Text(strings("英语聊天练表达，学习辅导用中文答疑。辅导可直接开始，也可以先写下问题。"))
+                                .font(.caption).foregroundStyle(XiaoLiaoTheme.muted)
                         }
                         practiceGuide
                     }
@@ -74,7 +87,7 @@ struct NewConversationView: View {
                 Text(strings("轻点伙伴回复上的播放按钮听英语，轻点「英文」查看文字。"))
                 Text(strings("轻点自己的消息，再轻点「中文」查看翻译。录音需先完成转写。"))
                 Text(strings("想让对方说简单一点？轻点「系统」，输入你的要求；这条消息不计入练习统计。"))
-                Text(strings("录音留在设备上；识别出的文字会发送给 AI，用于回复和语法分析。"))
+                Text(strings("录音留在设备上，识别出的文字用于 AI 回复。只有英语聊天中的练习会做语法分析；学习辅导不计入聊天统计。"))
             }
             .font(.subheadline)
             .foregroundStyle(XiaoLiaoTheme.muted)
@@ -93,7 +106,7 @@ struct NewConversationView: View {
         VStack(spacing: 16) {
             ZStack(alignment: .topLeading) {
                 if viewModel.prompt.isEmpty {
-                    Text(strings("例如：我在咖啡店点单，请扮演店员，用简单的英语和我聊天。"))
+                    Text(strings("例如：练习咖啡店点单，或问问现在完成时怎么用。"))
                         .foregroundStyle(XiaoLiaoTheme.muted)
                         .padding(.horizontal, 5)
                         .padding(.top, 8)
@@ -104,7 +117,7 @@ struct NewConversationView: View {
                     .scrollContentBackground(.hidden)
                     .focused($isPromptFocused)
                     .frame(minHeight: 120)
-                    .accessibilityLabel(strings("聊天话题和场景"))
+                    .accessibilityLabel(strings("聊天话题或学习问题"))
                     .accessibilityIdentifier("conversation.prompt")
             }
             .font(.body)

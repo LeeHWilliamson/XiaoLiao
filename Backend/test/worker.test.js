@@ -90,7 +90,7 @@ test("raw Responses output is parsed after reasoning items; keys never leave the
   assert.equal(body.requestID, request.requestID);
   assert.equal(body.conversationID, request.conversationID);
   assert.equal(body.model, "gpt-6.1-terra");
-  assert.equal(body.promptVersion, "xiaoliao-text-v2-preferences");
+  assert.equal(body.promptVersion, "xiaoliao-text-v3-guided-learning");
   assert.ok(!JSON.stringify(body).includes("server-only-test-key"));
 });
 test("system requests return only a system answer and validated changed settings", async t => {

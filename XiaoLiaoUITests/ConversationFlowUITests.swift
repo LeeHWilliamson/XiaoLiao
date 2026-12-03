@@ -57,12 +57,12 @@ final class ConversationFlowUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Learning statistics"].waitForExistence(timeout: 5))
         XCTAssertEqual(app.buttons["stats.grammar.category.verb-tense"].label, "Verb tense")
         returnToConversation(in: app)
-        XCTAssertEqual(app.buttons["conversation.start"].label, "Chat")
+        XCTAssertEqual(app.buttons["conversation.start"].label, "Start chatting")
         XCTAssertEqual(app.textViews["conversation.prompt"].value as? String, originalPrompt)
         app.terminate()
         app.launch()
         XCTAssertTrue(app.buttons["conversation.start"].waitForExistence(timeout: 5))
-        XCTAssertEqual(app.buttons["conversation.start"].label, "Chat")
+        XCTAssertEqual(app.buttons["conversation.start"].label, "Start chatting")
         openMenuDestination("menu.settings", in: app)
         XCTAssertEqual(grading.value as? String, "1")
         scrollTo(grading, in: app)
@@ -70,7 +70,7 @@ final class ConversationFlowUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["对话设置"].waitForExistence(timeout: 5))
         XCTAssertEqual(app.buttons["settings.tone.casual"].value as? String, "已选择")
         returnToConversation(in: app)
-        XCTAssertEqual(app.buttons["conversation.start"].label, "聊天")
+        XCTAssertEqual(app.buttons["conversation.start"].label, "开始聊天")
     }
 
     @MainActor
@@ -91,7 +91,7 @@ final class ConversationFlowUITests: XCTestCase {
         draft.typeText(typedMessage)
         XCTAssertTrue(send.isEnabled)
         send.tap()
-        let sent = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@",
+        let sent = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@",
                                                     "message.", typedMessage)).firstMatch
         XCTAssertTrue(sent.waitForExistence(timeout: 5))
         XCTAssertFalse(send.isEnabled)
@@ -104,7 +104,7 @@ final class ConversationFlowUITests: XCTestCase {
         draft.typeText(systemRequest)
         XCTAssertTrue(send.isEnabled)
         send.tap()
-        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", systemRequest))
+        XCTAssertTrue(app.textViews.matching(NSPredicate(format: "value CONTAINS %@", systemRequest))
             .firstMatch.waitForExistence(timeout: 5))
         XCTAssertEqual(app.buttons["conversation.systemMode"].value as? String, "未选择")
     }
@@ -249,7 +249,7 @@ final class ConversationFlowUITests: XCTestCase {
 
     @MainActor
     private func scrollTo(_ element: XCUIElement, in app: XCUIApplication) {
-        for _ in 0..<8 {
+        for _ in 0..<20 {
             if element.isHittable { return }
             app.swipeUp()
         }
@@ -292,7 +292,7 @@ final class ConversationFlowUITests: XCTestCase {
         XCTAssertTrue(app.buttons[messageID].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["conversation.record"].isEnabled)
         openMenuDestination("menu.statistics", in: app)
-        XCTAssertTrue(app.staticTexts["全部对话 · 累计学习记录"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["英语聊天 · 累计学习记录"].waitForExistence(timeout: 5))
     }
 
     @MainActor
@@ -340,12 +340,12 @@ final class ConversationFlowUITests: XCTestCase {
         XCTAssertTrue(learnerTranslation.exists)
         XCTAssertFalse(app.buttons["action.\(learnerID).play"].isEnabled)
         learnerTranslation.tap()
-        XCTAssertTrue(app.staticTexts["我今天喝了杯咖啡"].exists)
+        XCTAssertTrue(app.textViews.matching(NSPredicate(format: "value == %@", "我今天喝了杯咖啡")).firstMatch.exists)
         audio.tap()
         XCTAssertFalse(learnerTranslation.exists)
         XCTAssertTrue(transcript.exists)
         transcript.tap()
-        XCTAssertTrue(app.staticTexts["Do you love turtles?"].exists)
+        XCTAssertTrue(app.textViews.matching(NSPredicate(format: "value == %@", "Do you love turtles?")).firstMatch.exists)
         audio.tap()
         XCTAssertFalse(transcript.exists)
 
@@ -360,7 +360,7 @@ final class ConversationFlowUITests: XCTestCase {
         start.tap()
         XCTAssertTrue(audio.waitForExistence(timeout: 5))
         XCTAssertFalse(app.buttons.matching(NSPredicate(format: "identifier ENDSWITH %@", ".transcribe")).firstMatch.exists)
-        XCTAssertFalse(app.staticTexts["Do you love turtles?"].exists)
+        XCTAssertFalse(app.textViews.matching(NSPredicate(format: "value == %@", "Do you love turtles?")).firstMatch.exists)
     }
 
     @MainActor
@@ -496,7 +496,7 @@ final class ConversationFlowUITests: XCTestCase {
         XCTAssertTrue(draft.waitForExistence(timeout: 5))
         draft.tap()
         draft.typeText("help\n")
-        let response = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "暂时无法回答任意问题")).firstMatch
+        let response = app.textViews.matching(NSPredicate(format: "value CONTAINS %@", "暂时无法回答任意问题")).firstMatch
         XCTAssertTrue(response.waitForExistence(timeout: 5))
         XCTAssertEqual(toggle.value as? String, "未选择")
         XCTAssertTrue(app.buttons["conversation.record"].isEnabled)
@@ -510,5 +510,143 @@ extension XCUIApplication {
         // A unique durable store for each test; relaunches of this instance reuse it.
         app.launchEnvironment["XIAOLIAO_UI_TEST_STORE"] = UUID().uuidString
         return app
+    }
+}
+
+extension ConversationFlowUITests {
+    @MainActor
+    func testNativeMessageCopyCanBePastedIntoComposerWithoutEditingOriginal() {
+        let app = XCUIApplication.isolatedHistoryApp()
+        app.launchArguments += ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launch()
+        app.buttons["conversation.suggest"].tap()
+        app.buttons["conversation.start"].tap()
+        app.buttons["conversation.keyboard"].tap()
+        let draft = app.descendants(matching: .any)["conversation.draft"].firstMatch
+        draft.tap()
+        draft.typeText("Copyable")
+        app.buttons["conversation.sendText"].tap()
+        let message = app.textViews.matching(NSPredicate(format: "value == %@ AND identifier BEGINSWITH %@", "Copyable", "message.")).firstMatch
+        XCTAssertTrue(message.waitForExistence(timeout: 5))
+        message.press(forDuration: 1.2)
+        let copyItem = app.menuItems["Copy"]
+        let copy = copyItem.waitForExistence(timeout: 2) ? copyItem : app.buttons["Copy"]
+        XCTAssertTrue(copy.waitForExistence(timeout: 3))
+        copy.tap()
+        draft.tap()
+        draft.press(forDuration: 1.2)
+        let pasteItem = app.menuItems["Paste"]
+        let paste = pasteItem.waitForExistence(timeout: 2) ? pasteItem : app.buttons["Paste"]
+        XCTAssertTrue(paste.waitForExistence(timeout: 3))
+        paste.tap()
+        XCTAssertEqual(draft.value as? String, "Copyable")
+        XCTAssertEqual(message.value as? String, "Copyable")
+    }
+}
+
+extension ConversationFlowUITests {
+    @MainActor
+    func testCategoryEvidenceCanExcludeAndRestoreWithoutDeletingTheStatement() {
+        let app = XCUIApplication.isolatedHistoryApp()
+        app.launchEnvironment["XIAOLIAO_UI_TEST_STATS_FIXTURE"] = "1"
+        app.launch()
+        openMenuDestination("menu.statistics", in: app)
+        let category = app.buttons["stats.grammar.category.subject-verb-agreement"]
+        XCTAssertTrue(category.waitForExistence(timeout: 5))
+        category.tap()
+        let exclude = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "stats.grammar.exclude.")).firstMatch
+        scrollTo(exclude, in: app)
+        XCTAssertTrue(exclude.isHittable)
+        let identifier = exclude.identifier
+        exclude.tap()
+        let restore = app.buttons[identifier]
+        let restoredLabel = NSPredicate(format: "label == %@", "恢复计入本项指标")
+        expectation(for: restoredLabel, evaluatedWith: restore)
+        waitForExpectations(timeout: 5)
+        XCTAssertTrue(restore.exists)
+        restore.tap()
+        expectation(for: NSPredicate(format: "label == %@", "从本项指标排除这条错误记录"), evaluatedWith: app.buttons[identifier])
+        waitForExpectations(timeout: 5)
+    }
+
+    @MainActor
+    func testCategoryDiscussionOpensARefereeDraftWithoutSending() {
+        let app = XCUIApplication.isolatedHistoryApp()
+        app.launchEnvironment["XIAOLIAO_UI_TEST_STATS_FIXTURE"] = "1"
+        app.launch()
+        openMenuDestination("menu.statistics", in: app)
+        XCTAssertTrue(app.buttons["stats.grammar.category.verb-tense"].waitForExistence(timeout: 5))
+        let discuss = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "stats.grammar.discuss.")).firstMatch
+        scrollTo(discuss, in: app)
+        XCTAssertTrue(discuss.isHittable)
+        discuss.tap()
+        let draft = app.descendants(matching: .any)["conversation.draft"].firstMatch
+        XCTAssertTrue(draft.waitForExistence(timeout: 5))
+        XCTAssertTrue((draft.value as? String)?.contains("原句：") == true)
+        XCTAssertFalse(app.buttons["conversation.systemMode"].exists)
+        XCTAssertTrue(app.staticTexts["学习辅导 · 不计入聊天统计"].exists)
+        XCTAssertTrue(app.buttons["conversation.sendText"].isEnabled)
+        XCTAssertFalse(app.descendants(matching: .any)["conversation.replyLoading"].firstMatch.exists)
+    }
+}
+
+extension ConversationFlowUITests {
+    @MainActor
+    func testGuidedLearningStartsWithoutTopicPersistsAndStaysOutsideChatStatistics() {
+        let app = XCUIApplication.isolatedHistoryApp()
+        app.launch()
+        XCTAssertFalse(app.buttons["conversation.start"].isEnabled)
+        let guided = app.buttons["conversation.startGuidedLearning"]
+        XCTAssertTrue(guided.waitForExistence(timeout: 5))
+        XCTAssertTrue(guided.isEnabled)
+        guided.tap()
+        XCTAssertTrue(app.staticTexts["学习辅导 · 不计入聊天统计"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["conversation.statistics"].exists)
+        XCTAssertFalse(app.buttons["conversation.systemMode"].exists)
+        let draft = app.descendants(matching: .any)["conversation.draft"].firstMatch
+        draft.tap()
+        draft.typeText("She go every day.")
+        app.buttons["conversation.sendText"].tap()
+        openMenuDestination("menu.statistics", in: app)
+        XCTAssertTrue(app.staticTexts["stats.empty"].waitForExistence(timeout: 5))
+        app.terminate()
+        app.launch()
+        openMenu(in: app)
+        let session = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@", "menu.session.", "学习辅导")).firstMatch
+        XCTAssertTrue(session.waitForExistence(timeout: 5))
+        session.tap()
+        XCTAssertTrue(app.staticTexts["学习辅导 · 不计入聊天统计"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.textViews.matching(NSPredicate(format: "value == %@", "She go every day.")).firstMatch.exists)
+        XCTAssertFalse(app.buttons["conversation.statistics"].exists)
+    }
+}
+
+extension ConversationFlowUITests {
+    @MainActor
+    func testFourPartnerVoiceButtonsPersistAcrossChatsAndRelaunchWithoutPlaying() {
+        let app = XCUIApplication.isolatedHistoryApp()
+        app.launch()
+        openMenuDestination("menu.settings", in: app)
+        for choice in ["americanMale", "americanFemale", "britishMale", "britishFemale"] {
+            let button = app.buttons["settings.partnerVoice.\(choice)"]
+            XCTAssertTrue(button.waitForExistence(timeout: 5))
+            scrollTo(button, in: app)
+            button.tap()
+            XCTAssertEqual(button.value as? String, "已选择")
+        }
+        returnToConversation(in: app)
+        app.buttons["conversation.suggest"].tap()
+        app.buttons["conversation.start"].tap()
+        openMenuDestination("menu.settings", in: app)
+        let male = app.buttons["settings.partnerVoice.britishMale"]
+        scrollTo(male, in: app)
+        male.tap()
+        XCTAssertEqual(male.value as? String, "已选择")
+        app.terminate()
+        app.launch()
+        openMenuDestination("menu.settings", in: app)
+        scrollTo(male, in: app)
+        XCTAssertEqual(male.value as? String, "已选择")
+        XCTAssertFalse(app.otherElements.matching(NSPredicate(format: "identifier BEGINSWITH 'voice.loading.'")).firstMatch.exists)
     }
 }

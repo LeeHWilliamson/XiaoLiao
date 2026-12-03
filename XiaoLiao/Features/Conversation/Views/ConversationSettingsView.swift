@@ -31,6 +31,14 @@ struct ConversationSettingsView: View {
                             viewModel.updateSettings(.replyLength) { $0.replyLength = value }
                         }),
                         label: { strings.isEnglish && $0 == .complex ? "Long" : strings($0.title) })
+                    VStack(alignment: .leading, spacing: 12) {
+                        ConversationSettingSection(title: strings("伙伴声音"), identifier: "partnerVoice",
+                            options: PartnerVoice.allCases, selection: Binding(get: { viewModel.partnerVoice }, set: { voice in
+                                viewModel.updatePartnerVoice(voice)
+                            }), label: { strings($0.title) }, columnCount: 2)
+                        Text(strings("用于英语聊天的语音播放；选择会保存在当前聊天中，也会用于新聊天。更换声音不会自动播放。"))
+                            .font(.caption).foregroundStyle(XiaoLiaoTheme.muted)
+                    }
                     learningPreferencesSection
                     VStack(alignment: .leading, spacing: 8) {
                         Toggle("Grading Mode / 评分模式", isOn: $gradingMode)
@@ -125,12 +133,15 @@ private struct ConversationSettingSection<Option: Identifiable & Equatable>: Vie
     let options: [Option]
     @Binding var selection: Option
     let label: (Option) -> String
+    var columnCount: Int = 3
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(title).font(.headline).accessibilityAddTraits(.isHeader)
             if dynamicTypeSize.isAccessibilitySize {
                 VStack(spacing: 12) { choices }
+            } else if options.count > columnCount {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: columnCount), spacing: 12) { choices }
             } else {
                 HStack(spacing: 12) { choices }
             }

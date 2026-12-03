@@ -2,7 +2,7 @@ import Foundation
 
 /// Provider-independent wire contract. Audio files and statistics never enter this payload.
 nonisolated struct ConversationReplyRequest: Codable, Equatable, Sendable {
-    enum Kind: String, Codable, Sendable { case partner, system }
+    enum Kind: String, Codable, Sendable { case partner, system, guidedLearning }
     struct Turn: Codable, Equatable, Sendable {
         let id: String
         let role: Message.SenderRole
@@ -35,7 +35,7 @@ nonisolated struct ConversationReplyRequest: Codable, Equatable, Sendable {
         prompt = session.prompt
         settings = session.settings
         replyToMessageID = message?.id
-        kind = message?.purpose == .systemAssistance ? .system : .partner
+        kind = session.kind == .guidedLearning ? .guidedLearning : message?.purpose == .systemAssistance ? .system : .partner
         let latestIDs = Set(session.latestMessages.map(\.id))
         // Append order puts an edit after the reply to its original exact version.
         let turns = session.messages.filter { latestIDs.contains($0.id) }.compactMap { record -> Turn? in
@@ -185,6 +185,9 @@ nonisolated struct ConversationReplyService: Sendable {
         catch { throw ConversationReplyError.unavailable }
         guard let response = response as? HTTPURLResponse else { throw ConversationReplyError.invalidResponse }
         guard response.statusCode == 200 else {
+            if response.statusCode == 404, path == "v1/messages/speech" {
+                throw ConversationReplyError.server("Natural voice is not available on this server yet. Deploy the latest Worker or use device voice.")
+            }
             if response.statusCode == 404, path == "v1/messages/translate" {
                 throw ConversationReplyError.server("Chinese translation is not available on this server yet. Deploy the latest Worker and retry.")
             }
@@ -215,7 +218,7 @@ nonisolated struct MessageTranslationRequest: Codable, Equatable, Sendable {
     let translationVersion: String
 
     init?(message: Message) {
-        guard message.senderRole == .user, message.purpose == .conversationPractice,
+        guard message.senderRole == .user, (message.purpose == .conversationPractice || message.purpose == .guidedLearning),
               message.status == .complete, message.origin != .fixture,
               UUID(uuidString: message.id) != nil, UUID(uuidString: message.conversationID) != nil,
               message.revision > 0, message.revision <= 9_007_199_254_740_991,
@@ -232,7 +235,7 @@ nonisolated struct MessageTranslationRequest: Codable, Equatable, Sendable {
 
     func matches(_ message: Message) -> Bool {
         message.id == messageID && message.conversationID == conversationID && message.revision == messageRevision
-            && message.senderRole == .user && message.purpose == .conversationPractice && message.status == .complete
+            && message.senderRole == .user && (message.purpose == .conversationPractice || message.purpose == .guidedLearning) && message.status == .complete
             && message.statisticsText?.source == textSource && message.statisticsText?.text == text
     }
 }
