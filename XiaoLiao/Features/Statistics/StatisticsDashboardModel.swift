@@ -1,6 +1,26 @@
 import Foundation
 import Observation
 
+nonisolated enum StatisticsDateFilter: String, CaseIterable, Identifiable, Hashable, Sendable {
+    case today, past30Days, allTime
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .today: "今天"
+        case .past30Days: "过去30天"
+        case .allTime: "全部时间"
+        }
+    }
+    func interval(relativeTo now: Date, calendar: Calendar) -> DateInterval? {
+        switch self {
+        case .today: calendar.dateInterval(of: .day, for: now)
+        case .past30Days:
+            calendar.date(byAdding: .day, value: -30, to: now).map { DateInterval(start: $0, end: now) }
+        case .allTime: nil
+        }
+    }
+}
+
 @MainActor
 @Observable
 final class StatisticsDashboardModel {
@@ -11,7 +31,23 @@ final class StatisticsDashboardModel {
     }
 
     private(set) var state: State
-    var selectedCategory: GrammarObservation.TrackedCategory = .verbTense
+    var selectedCategory: GrammarObservation.TrackedCategory = .verbTense {
+        didSet { if oldValue != selectedCategory { expandedMistakeID = nil } }
+    }
+    private(set) var dateFilter: StatisticsDateFilter = .allTime
+    private(set) var expandedMistakeID: String?
+
+    func selectDateFilter(_ filter: StatisticsDateFilter) {
+        guard dateFilter != filter else { return }
+        dateFilter = filter
+        expandedMistakeID = nil
+        requestID = UUID() // Invalidate a completion before SwiftUI starts its next task.
+        state = .loading
+    }
+
+    func expandMistake(_ id: String?) {
+        expandedMistakeID = id.flatMap { value in selectedMistakes.contains(where: { $0.id == value }) ? value : nil }
+    }
     @ObservationIgnored private var requestID = UUID()
 
     init(snapshot: StatisticsSnapshot? = nil) {
@@ -31,6 +67,7 @@ final class StatisticsDashboardModel {
             let result = try await operation()
             guard !Task.isCancelled, requestID == request else { return }
             state = .loaded(result)
+            if let id = expandedMistakeID, !selectedMistakes.contains(where: { $0.id == id }) { expandedMistakeID = nil }
         } catch {
             guard !Task.isCancelled, requestID == request else { return }
             state = .failed
@@ -47,7 +84,7 @@ final class StatisticsDashboardModel {
     var selectedMetric: GrammarMetricSummary? { grammarMetrics.first { $0.category == selectedCategory } }
 
     var selectedMistakes: [GrammarMistake] {
-        (snapshot?.grammarMistakes ?? []).filter { $0.category == selectedCategory }.sorted {
+        (snapshot?.grammarMistakes ?? []).filter { $0.category == selectedCategory && $0.includedCount > 0 }.sorted {
             $0.submittedAt == $1.submittedAt ? $0.id < $1.id : $0.submittedAt > $1.submittedAt
         }
     }
@@ -65,6 +102,11 @@ final class StatisticsDashboardModel {
     }
 
     var dateDomain: ClosedRange<Date> {
+        if let interval = snapshot?.interval {
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = snapshot.flatMap { TimeZone(identifier: $0.timeZoneIdentifier) } ?? .current
+            return calendar.startOfDay(for: interval.start)...interval.end
+        }
         if let first = snapshot?.days.first, let last = snapshot?.days.last { return first.start...last.end }
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = snapshot.flatMap { TimeZone(identifier: $0.timeZoneIdentifier) } ?? .current
@@ -111,11 +153,11 @@ nonisolated struct StatisticsVocabularyPoint: Identifiable, Equatable {
 extension GrammarObservation.TrackedCategory {
     var metricExplanation: String {
         switch self {
-        case .verbTense: "检查动词时态是否符合表达的时间。每个适用的限定动词组计为一次机会，不把每个助动词单独计分。"
-        case .tenseConsistency: "检查同一条消息中可比较的相邻分句是否保持合理的时态关系。明确的时间变化或合理的时态转换不应算作错误。"
-        case .articles: "检查名词短语中 a、an、the 或不使用冠词的选择。没有适用的冠词选择时，不计为一次机会。"
-        case .prepositions: "检查介词的使用、选择或遗漏。不把所有词或短语动词中的小品词都当作介词机会。"
-        case .subjectVerbAgreement: "检查限定动词与主语的人称、单复数是否一致。没有人称或数变化的动词形式不计为这类机会。"
+        case .verbTense: "动词时态表示动作或状态发生的时间。"
+        case .tenseConsistency: "时态一致性是指句子或相邻分句之间的时态关系符合事件的时间顺序。"
+        case .articles: "冠词 a、an 和 the 帮助说明名词是泛指还是特指，也包括不使用冠词的情况。"
+        case .prepositions: "介词用于表达时间、地点、方向和其他关系，例如 in、on 和 at。"
+        case .subjectVerbAgreement: "主谓一致是指动词形式与主语的人称和单复数相匹配。"
         }
     }
 

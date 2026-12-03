@@ -102,7 +102,14 @@ nonisolated struct ConversationSession: Identifiable, Equatable, Codable, Sendab
                 latest.append(record)
             }
         }
-        return latest
+        // Keep all immutable versions/replies in storage, but remove a reply
+        // from the feed and future AI context once its learner target is edited.
+        let latestLearnerIDs = Set(latest.filter { $0.senderRole == .user }.map(\.id))
+        let replacedLearnerIDs = Set(records.filter { $0.senderRole == .user && !latestLearnerIDs.contains($0.id) }.map(\.id))
+        return latest.filter { message in
+            guard message.senderRole == .aiPartner, let target = message.replyToMessageID else { return true }
+            return !replacedLearnerIDs.contains(target)
+        }
     }
 
     enum ValidationError: Error { case invalidMessage, invalidEditChain, invalidObservation }

@@ -10,7 +10,7 @@ struct StatisticsDashboardView: View {
     let onDiscuss: ((GrammarMistake) -> String?)?
     @State private var dashboard: StatisticsDashboardModel
     @State private var evidenceIssue: String?
-    @State private var evidenceVisibleCount = 5
+    @State private var mistakeToRemove: GrammarMistake?
     @Environment(\.scenePhase) private var scenePhase
     @ScaledMetric(relativeTo: .largeTitle) private var titleSize: CGFloat = 24
     @ScaledMetric(relativeTo: .body) private var chartHeight: CGFloat = 235
@@ -51,6 +51,11 @@ struct StatisticsDashboardView: View {
             .padding(.vertical, 8)
             .frame(maxWidth: 720)
             .frame(maxWidth: .infinity)
+            dateFilterControls
+                .padding(.horizontal, 20)
+                .padding(.vertical, 8)
+                .frame(maxWidth: 720)
+                .frame(maxWidth: .infinity)
             ScrollView {
                 VStack(alignment: .leading, spacing: 24) {
                     switch dashboard.state {
@@ -87,7 +92,7 @@ struct StatisticsDashboardView: View {
         .foregroundStyle(XiaoLiaoTheme.ink)
         .toolbar(.hidden, for: .navigationBar)
         .accessibilityIdentifier(conversationID == nil ? "stats.screen" : "stats.conversation.screen")
-        .task { await load() }
+        .task(id: dashboard.dateFilter) { await load() }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { Task { await load() } }
         }
@@ -99,7 +104,21 @@ struct StatisticsDashboardView: View {
         }
         .onChange(of: dashboard.selectedCategory) { _, _ in
             evidenceIssue = nil
-            evidenceVisibleCount = 5
+            mistakeToRemove = nil
+        }
+        .onChange(of: dashboard.dateFilter) { _, _ in
+            evidenceIssue = nil
+            mistakeToRemove = nil
+        }
+        .alert(strings("从记录中移除？"), isPresented: Binding(get: { mistakeToRemove != nil }, set: { if !$0 { mistakeToRemove = nil } }), presenting: mistakeToRemove) { item in
+            Button(strings("从记录中移除"), role: .destructive) {
+                evidenceIssue = conversation.removeGrammarMistake(item)
+                if evidenceIssue == nil { dashboard.expandMistake(nil) }
+                mistakeToRemove = nil
+            }
+            Button(strings("取消"), role: .cancel) { mistakeToRemove = nil }
+        } message: { item in
+            Text(strings("这会永久移除这条消息在“\(strings(item.category.title))”中的错误记录，并更新统计。原始对话消息会保留。此操作无法撤销。"))
         }
     }
 
@@ -108,9 +127,36 @@ struct StatisticsDashboardView: View {
     private var queueIssue: String? { conversation.grammarQueueIssue(conversationID: conversationID) }
     private var grammarFailure: String? { conversation.grammarFailureMessage(conversationID: conversationID) }
 
+    private var dateFilterControls: some View {
+        HStack(spacing: 8) {
+            ForEach(StatisticsDateFilter.allCases) { filter in
+                Button { dashboard.selectDateFilter(filter) } label: {
+                    Text(strings(filter.title))
+                        .font(.subheadline.weight(.medium))
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .padding(.horizontal, 4)
+                        .foregroundStyle(dashboard.dateFilter == filter ? XiaoLiaoTheme.surface : XiaoLiaoTheme.ink)
+                        .background(dashboard.dateFilter == filter ? XiaoLiaoTheme.green : XiaoLiaoTheme.surface,
+                                    in: RoundedRectangle(cornerRadius: 14))
+                        .overlay { RoundedRectangle(cornerRadius: 14).strokeBorder(XiaoLiaoTheme.border, lineWidth: 1) }
+                }
+                .buttonStyle(.plain)
+                .accessibilityValue(strings(dashboard.dateFilter == filter ? "已选择" : "未选择"))
+                .accessibilityAddTraits(dashboard.dateFilter == filter ? .isSelected : [])
+                .accessibilityIdentifier("stats.dateFilter.\(filter.rawValue)")
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(strings("日期范围"))
+    }
+
     private func load() async {
+        let calendar = Calendar.current
+        let interval = dashboard.dateFilter.interval(relativeTo: Date(), calendar: calendar)
         await dashboard.load {
-            try await conversation.statisticsSnapshot(conversationID: conversationID)
+            try await conversation.statisticsSnapshot(interval: interval, calendar: calendar, conversationID: conversationID)
         }
     }
 
@@ -125,49 +171,36 @@ struct StatisticsDashboardView: View {
                 .accessibilityIdentifier("stats.empty")
         }
 
-        StatisticsCard(title: strings("语法"), subtitle: strings("点击横条，查看该项的每日准确率")) {
+        StatisticsCard(title: strings("语法")) {
             GrammarProficiencyChart(metrics: dashboard.grammarMetrics, selection: $dashboard.selectedCategory)
-            Text(strings("已评估 \(snapshot.overall.grammarEvaluatedAttempts) / \(snapshot.overall.practiceAttempts) 次练习；不确定的机会不计入准确率。"))
+            Text(strings("— 表示尚无可评分结果，不代表零分。"))
                 .font(.caption)
-            Text(strings("AI 语法分析 · 根据本条消息的上下文判断"))
-                .font(.caption)
-            if snapshot.grammarMistakes?.contains(where: { $0.excludedCount > 0 }) == true {
-                Text(strings("已应用手动排除；下方可查看并恢复。"))
-                    .font(.caption).foregroundStyle(XiaoLiaoTheme.muted)
-                    .accessibilityIdentifier("stats.grammar.adjusted")
-            }
-            Text(strings("— 表示尚无可评分结果，不代表零分。AI 判断可能有误，准确率不代表标准化英语水平。"))
-                .font(.caption)
-            if pendingGrammarCount > 0 || failedGrammarCount > 0 {
-                Text(strings("待分析 \(pendingGrammarCount) 条 · 未完成 \(failedGrammarCount) 条"))
-                    .font(.caption)
-                    .accessibilityIdentifier("stats.grammar.queue")
-            }
-            if let issue = queueIssue {
-                Text(strings.error(issue)).font(.callout)
-            } else if let failure = grammarFailure {
-                Text(strings.error(failure)).font(.callout)
-            }
-            if failedGrammarCount > 0 || queueIssue != nil {
-                Text(strings.error("分析失败不会影响聊天，也不会计为语法错误。"))
-                    .font(.caption)
-                Button(strings("重试语法分析")) { conversation.retryFailedGrammarEvaluations(conversationID: conversationID) }
-                    .buttonStyle(.bordered)
-                    .tint(XiaoLiaoTheme.ink)
-                    .frame(minHeight: 44)
-                    .accessibilityIdentifier("stats.grammar.retry")
+        }
+
+        if pendingGrammarCount > 0 || failedGrammarCount > 0 || queueIssue != nil || grammarFailure != nil {
+            StatisticsCard(title: strings("语法分析")) {
+                if pendingGrammarCount > 0 || failedGrammarCount > 0 {
+                    Text(strings("待分析 \(pendingGrammarCount) 条 · 未完成 \(failedGrammarCount) 条"))
+                        .font(.caption).accessibilityIdentifier("stats.grammar.queue")
+                }
+                if let issue = queueIssue { Text(strings.error(issue)).font(.callout) }
+                else if let failure = grammarFailure { Text(strings.error(failure)).font(.callout) }
+                if failedGrammarCount > 0 || queueIssue != nil {
+                    Button(strings("重试语法分析")) { conversation.retryFailedGrammarEvaluations(conversationID: conversationID) }
+                        .buttonStyle(.bordered).tint(XiaoLiaoTheme.ink).frame(minHeight: 44)
+                        .accessibilityIdentifier("stats.grammar.retry")
+                }
             }
         }
 
-        StatisticsCard(title: strings("\(strings(dashboard.selectedCategory.title)) · 趋势"), subtitle: strings("每日正确机会 ÷ 当日已确定结果的机会")) {
+        StatisticsCard(title: strings("\(strings(dashboard.selectedCategory.title)) · 趋势")) {
             Text(dashboard.selectedMetric?.accuracy.map { strings("累计准确率 \($0.formatted(.percent.precision(.fractionLength(0))))") } ?? strings("尚无可用的评估结果"))
                 .font(.subheadline.weight(.semibold))
+                .accessibilityLabel("\(strings(dashboard.selectedCategory.title))：\(dashboard.selectedMetric?.accuracy.map { $0.formatted(.percent.precision(.fractionLength(0))) } ?? "—")")
+                .accessibilityIdentifier("stats.grammar.selected")
             StatisticsLineChart(points: dashboard.grammarTrend, dates: dashboard.dateDomain, format: .accuracy,
                                 emptyMessage: strings("暂无该项的趋势数据"), identifier: "stats.grammar.trend")
                 .accessibilityLabel(strings("\(strings(dashboard.selectedCategory.title))，每日准确率"))
-            Text(strings("\(strings(dashboard.selectedCategory.title))每日准确率"))
-                .font(.caption)
-                .accessibilityIdentifier("stats.grammar.selected")
         }
 
         grammarEvidence(snapshot)
@@ -199,22 +232,14 @@ struct StatisticsDashboardView: View {
     }
 
     private func grammarEvidence(_ snapshot: StatisticsSnapshot) -> some View {
-        StatisticsCard(title: strings("\(strings(dashboard.selectedCategory.title)) · 指标与记录")) {
-            Text(strings(dashboard.selectedCategory.metricExplanation))
-                .font(.callout)
-            Text(strings("准确率 = 正确机会 ÷（正确机会 + 错误机会）。不确定和手动排除的错误不进入分母；排除不等于改判为正确。"))
-                .font(.caption)
-            Text(strings("下列每条提交或编辑单独计为一次练习。× 排除该条在本类别中被标记的错误；原句和分析仍保留，可随时恢复。"))
-                .font(.caption)
-            Text(strings("排除会影响所有包含这条记录的总体、每日和对话指标，不会删除练习记录。"))
-                .font(.caption)
+        StatisticsCard(title: strings("\(strings(dashboard.selectedCategory.title)) · 错误记录")) {
+            Text(strings(dashboard.selectedCategory.metricExplanation)).font(.callout)
             if snapshot.grammarMistakes != nil {
-                Text(strings("计入错误 \(dashboard.selectedMetric?.incorrect ?? 0) 处 · 已排除 \(dashboard.selectedMistakes.reduce(0) { $0 + $1.excludedCount }) 处"))
+                Text(strings("错误总数：\(dashboard.selectedMetric?.incorrect ?? 0)"))
                     .font(.subheadline.weight(.semibold))
                     .accessibilityIdentifier("stats.grammar.evidence.count")
             } else {
-                Text(strings("错误明细暂不可用，请刷新统计。"))
-                    .font(.callout)
+                Text(strings("错误明细暂不可用，请刷新统计。")).font(.callout)
             }
             if let evidenceIssue {
                 Text(strings.error(evidenceIssue)).font(.callout).foregroundStyle(XiaoLiaoTheme.red)
@@ -226,28 +251,26 @@ struct StatisticsDashboardView: View {
                 .frame(minHeight: 44).buttonStyle(.bordered).tint(XiaoLiaoTheme.green)
             }
             if snapshot.grammarMistakes != nil && dashboard.selectedMistakes.isEmpty {
-                Text(strings("当前范围没有本类别的错误记录。这不表示所有语法都已评估。"))
+                Text(strings("当前范围没有本类别的错误记录。"))
                     .font(.callout).foregroundStyle(XiaoLiaoTheme.muted)
-            }
-            Text(strings("讨论会新建学习辅导，保留原句和分析；发送问题后开始对话。"))
-                .font(.caption).foregroundStyle(XiaoLiaoTheme.muted)
-            LazyVStack(alignment: .leading, spacing: 12) {
-                ForEach(Array(dashboard.selectedMistakes.prefix(evidenceVisibleCount))) { item in
-                    GrammarMistakeEvidenceCard(item: item, canDiscuss: onDiscuss != nil, onExclude: {
-                        evidenceIssue = conversation.setGrammarMistakeExcluded(item, excluded: !item.isExcluded)
-                    }, onDiscuss: {
-                        evidenceIssue = onDiscuss?(item)
-                    })
-                    .environment(\.timeZone, TimeZone(identifier: snapshot.timeZoneIdentifier) ?? .current)
+            } else if snapshot.grammarMistakes != nil {
+                ScrollView(.vertical) {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        ForEach(dashboard.selectedMistakes) { item in
+                            GrammarMistakeEvidenceRow(item: item,
+                                isExpanded: Binding(get: { dashboard.expandedMistakeID == item.id }, set: { expanded in
+                                    dashboard.expandMistake(expanded ? item.id : nil)
+                                }), canDiscuss: onDiscuss != nil,
+                                onRemove: { mistakeToRemove = item },
+                                onDiscuss: { evidenceIssue = onDiscuss?(item) })
+                                .environment(\.timeZone, TimeZone(identifier: snapshot.timeZoneIdentifier) ?? .current)
+                        }
+                    }
+                    .padding(4)
                 }
-            }
-            if dashboard.selectedMistakes.count > evidenceVisibleCount {
-                Button(strings("显示更多记录（还剩 \(dashboard.selectedMistakes.count - evidenceVisibleCount) 条）")) {
-                    evidenceVisibleCount += 5
-                }
-                .frame(minHeight: 44)
-                .buttonStyle(.bordered).tint(XiaoLiaoTheme.green)
-                .accessibilityIdentifier("stats.grammar.evidence.more")
+                .frame(height: 320)
+                .scrollIndicators(.visible)
+                .accessibilityIdentifier("stats.grammar.evidence.list")
             }
         }
         .accessibilityIdentifier("stats.grammar.evidence")
@@ -481,75 +504,84 @@ private func chartEmptyMessage(_ text: String) -> some View {
         .allowsHitTesting(false)
 }
 
-private struct GrammarMistakeEvidenceCard: View {
+private struct GrammarMistakeEvidenceRow: View {
     @Environment(\.appStrings) private var strings
     let item: GrammarMistake
+    @Binding var isExpanded: Bool
     let canDiscuss: Bool
-    let onExclude: () -> Void
+    let onRemove: () -> Void
     let onDiscuss: () -> Void
+    private var findings: [GrammarObservation.Opportunity] {
+        item.opportunities.filter { !item.excludedOpportunityIDs.contains($0.id) }
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(item.conversationTitle).font(.subheadline.weight(.semibold))
-            VStack(alignment: .leading, spacing: 4) {
-                Text(item.submittedAt, format: .dateTime.year().month().day().hour().minute())
-                if item.messageRevision > 1 { Text(strings("编辑版本 \(item.messageRevision)")) }
-            }
-            .font(.caption).foregroundStyle(XiaoLiaoTheme.muted)
-            SelectableMessageText(text: item.text, highlightedWords: item.opportunities.map(\.textSpan),
-                highlightForeground: XiaoLiaoTheme.ink, highlightBackground: XiaoLiaoTheme.paper)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            ForEach(item.opportunities) { finding in
-                VStack(alignment: .leading, spacing: 6) {
-                    if let range = finding.textSpan.range(in: item.text) {
-                        Text(strings("原文片段：\(String(item.text[range]))")).font(.caption)
-                    }
-                    if let correction = finding.suggestedCorrection, !correction.isEmpty {
-                        Text(strings("建议修改")).font(.caption).foregroundStyle(XiaoLiaoTheme.muted)
-                        SelectableMessageText(text: correction, color: XiaoLiaoTheme.green)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    if let explanation = finding.explanation, !explanation.isEmpty {
-                        SelectableMessageText(text: explanation, textStyle: .subheadline)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+        DisclosureGroup(isExpanded: $isExpanded) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(item.conversationTitle).font(.subheadline.weight(.semibold))
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(item.submittedAt, format: .dateTime.year().month().day().hour().minute())
+                    if item.messageRevision > 1 { Text(strings("编辑版本 \(item.messageRevision)")) }
+                }
+                .font(.caption).foregroundStyle(XiaoLiaoTheme.muted)
+                SelectableMessageText(text: item.text, highlightedWords: findings.map(\.textSpan),
+                    highlightForeground: XiaoLiaoTheme.ink, highlightBackground: XiaoLiaoTheme.paper)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                ForEach(findings) { finding in
+                    VStack(alignment: .leading, spacing: 6) {
+                        if let range = finding.textSpan.range(in: item.text) {
+                            Text(strings("原文片段：\(String(item.text[range]))")).font(.caption)
+                        }
+                        if let correction = finding.suggestedCorrection, !correction.isEmpty {
+                            Text(strings("建议修改")).font(.caption).foregroundStyle(XiaoLiaoTheme.muted)
+                            SelectableMessageText(text: correction, color: XiaoLiaoTheme.green)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        if let explanation = finding.explanation, !explanation.isEmpty {
+                            SelectableMessageText(text: explanation, textStyle: .subheadline)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
                     }
                 }
-            }
-            if item.isExcluded {
-                Text(strings("已从本项指标排除 · 原始分析仍保留"))
-                    .font(.caption).foregroundStyle(XiaoLiaoTheme.muted)
-                    .accessibilityIdentifier("stats.grammar.excluded.\(item.id)")
-            }
-            HStack(spacing: 12) {
-                Button(action: onExclude) {
-                    Group {
-                        if item.isExcluded { Text(strings("恢复计入")).font(.subheadline) }
-                        else { Text("×").font(.title2) }
-                    }
-                    .frame(minWidth: 44, minHeight: 44)
-                    .padding(.horizontal, item.isExcluded ? 8 : 0)
-                    .xiaoLiaoCard(cornerRadius: 12)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 12) { actions }
+                    VStack(alignment: .leading, spacing: 12) { actions }
                 }
-                .accessibilityLabel(strings(item.isExcluded ? "恢复计入本项指标" : "从本项指标排除这条错误记录"))
-                .accessibilityIdentifier("stats.grammar.exclude.\(item.id)")
-                Button(action: onDiscuss) {
-                    HStack(spacing: 8) {
-                        Image(FigmaArtwork.voiceModeGlyph.rawValue)
-                            .renderingMode(.template).resizable().scaledToFit().frame(width: 20, height: 20)
-                            .accessibilityHidden(true)
-                        Text(strings("与裁判讨论")).font(.subheadline)
-                    }
-                    .frame(minHeight: 44).padding(.horizontal, 12)
-                    .xiaoLiaoCard(cornerRadius: 12)
-                }
-                .disabled(!canDiscuss)
-                .accessibilityIdentifier("stats.grammar.discuss.\(item.id)")
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain).foregroundStyle(XiaoLiaoTheme.green)
+            .padding(.vertical, 12)
+        } label: {
+            Text(item.text.replacingOccurrences(of: "\n", with: " "))
+                .font(.body).lineLimit(1).truncationMode(.tail)
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .accessibilityIdentifier("stats.grammar.mistake.summary.\(item.id)")
         }
-        .padding(16)
+        .tint(XiaoLiaoTheme.green)
+        .padding(.horizontal, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .xiaoLiaoCard(cornerRadius: 16)
         .accessibilityIdentifier("stats.grammar.mistake.\(item.id)")
+    }
+
+    @ViewBuilder
+    private var actions: some View {
+        Button(strings("从记录中移除"), action: onRemove)
+            .foregroundStyle(XiaoLiaoTheme.red)
+            .frame(minHeight: 44).padding(.horizontal, 12)
+            .xiaoLiaoCard(cornerRadius: 12)
+            .accessibilityIdentifier("stats.grammar.remove.\(item.id)")
+        Button(action: onDiscuss) {
+            HStack(spacing: 8) {
+                Image(FigmaArtwork.voiceModeGlyph.rawValue)
+                    .renderingMode(.template).resizable().scaledToFit().frame(width: 20, height: 20)
+                    .accessibilityHidden(true)
+                Text(strings("与裁判讨论")).font(.subheadline)
+            }
+            .frame(minHeight: 44).padding(.horizontal, 12)
+            .xiaoLiaoCard(cornerRadius: 12)
+        }
+        .foregroundStyle(XiaoLiaoTheme.green)
+        .disabled(!canDiscuss)
+        .accessibilityIdentifier("stats.grammar.discuss.\(item.id)")
     }
 }

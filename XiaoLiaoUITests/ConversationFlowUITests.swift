@@ -546,7 +546,7 @@ extension ConversationFlowUITests {
 
 extension ConversationFlowUITests {
     @MainActor
-    func testCategoryEvidenceCanExcludeAndRestoreWithoutDeletingTheStatement() {
+    func testCategoryMistakeRemovalNeedsConfirmationAndHasNoRestoreEntry() {
         let app = XCUIApplication.isolatedHistoryApp()
         app.launchEnvironment["XIAOLIAO_UI_TEST_STATS_FIXTURE"] = "1"
         app.launch()
@@ -554,19 +554,27 @@ extension ConversationFlowUITests {
         let category = app.buttons["stats.grammar.category.subject-verb-agreement"]
         XCTAssertTrue(category.waitForExistence(timeout: 5))
         category.tap()
-        let exclude = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "stats.grammar.exclude.")).firstMatch
-        scrollTo(exclude, in: app)
-        XCTAssertTrue(exclude.isHittable)
-        let identifier = exclude.identifier
-        exclude.tap()
-        let restore = app.buttons[identifier]
-        let restoredLabel = NSPredicate(format: "label == %@", "恢复计入本项指标")
-        expectation(for: restoredLabel, evaluatedWith: restore)
+        let pane = app.scrollViews["stats.grammar.evidence.list"]
+        scrollTo(pane, in: app)
+        let summary = app.staticTexts.matching(NSPredicate(format: "identifier BEGINSWITH %@", "stats.grammar.mistake.summary.")).firstMatch
+        XCTAssertTrue(summary.exists)
+        let identifier = summary.identifier
+        summary.tap()
+        let remove = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "stats.grammar.remove.")).firstMatch
+        for _ in 0..<8 where !remove.isHittable { pane.swipeUp() }
+        XCTAssertTrue(remove.isHittable)
+        remove.tap()
+        let alert = app.alerts["从记录中移除？"]
+        XCTAssertTrue(alert.waitForExistence(timeout: 5))
+        alert.buttons["取消"].tap()
+        XCTAssertTrue(app.staticTexts[identifier].exists)
+        remove.tap()
+        XCTAssertTrue(alert.waitForExistence(timeout: 5))
+        alert.buttons["从记录中移除"].tap()
+        expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: app.staticTexts[identifier])
         waitForExpectations(timeout: 5)
-        XCTAssertTrue(restore.exists)
-        restore.tap()
-        expectation(for: NSPredicate(format: "label == %@", "从本项指标排除这条错误记录"), evaluatedWith: app.buttons[identifier])
-        waitForExpectations(timeout: 5)
+        XCTAssertFalse(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "恢复计入")).firstMatch.exists)
+        XCTAssertFalse(app.buttons["stats.grammar.evidence.more"].exists)
     }
 
     @MainActor
@@ -576,8 +584,12 @@ extension ConversationFlowUITests {
         app.launch()
         openMenuDestination("menu.statistics", in: app)
         XCTAssertTrue(app.buttons["stats.grammar.category.verb-tense"].waitForExistence(timeout: 5))
+        let pane = app.scrollViews["stats.grammar.evidence.list"]
+        scrollTo(pane, in: app)
+        let summary = app.staticTexts.matching(NSPredicate(format: "identifier BEGINSWITH %@", "stats.grammar.mistake.summary.")).firstMatch
+        summary.tap()
         let discuss = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "stats.grammar.discuss.")).firstMatch
-        scrollTo(discuss, in: app)
+        for _ in 0..<8 where !discuss.isHittable { pane.swipeUp() }
         XCTAssertTrue(discuss.isHittable)
         discuss.tap()
         let draft = app.descendants(matching: .any)["conversation.draft"].firstMatch
@@ -648,5 +660,43 @@ extension ConversationFlowUITests {
         scrollTo(male, in: app)
         XCTAssertEqual(male.value as? String, "已选择")
         XCTAssertFalse(app.otherElements.matching(NSPredicate(format: "identifier BEGINSWITH 'voice.loading.'")).firstMatch.exists)
+    }
+}
+
+extension ConversationFlowUITests {
+    @MainActor
+    func testStatisticsDateFiltersAndSingleExpandedMistake() {
+        let app = XCUIApplication.isolatedHistoryApp()
+        app.launchEnvironment["XIAOLIAO_UI_TEST_STATS_FIXTURE"] = "1"
+        app.launch()
+        openMenuDestination("menu.statistics", in: app)
+        let today = app.buttons["stats.dateFilter.today"]
+        let recent = app.buttons["stats.dateFilter.past30Days"]
+        let all = app.buttons["stats.dateFilter.allTime"]
+        XCTAssertTrue(all.waitForExistence(timeout: 5))
+        XCTAssertEqual(all.value as? String, "已选择")
+        today.tap()
+        XCTAssertEqual(today.value as? String, "已选择")
+        recent.tap()
+        XCTAssertEqual(recent.value as? String, "已选择")
+        all.tap()
+        XCTAssertEqual(all.value as? String, "已选择")
+        let pane = app.scrollViews["stats.grammar.evidence.list"]
+        scrollTo(pane, in: app)
+        XCTAssertLessThanOrEqual(pane.frame.height, 321)
+        let summaries = app.staticTexts.matching(NSPredicate(format: "identifier BEGINSWITH %@", "stats.grammar.mistake.summary."))
+        XCTAssertGreaterThanOrEqual(summaries.count, 2)
+        let firstID = summaries.element(boundBy: 0).identifier
+        let secondID = summaries.element(boundBy: 1).identifier
+        let firstMistakeID = String(firstID.dropFirst("stats.grammar.mistake.summary.".count))
+        let secondMistakeID = String(secondID.dropFirst("stats.grammar.mistake.summary.".count))
+        app.staticTexts[firstID].tap()
+        XCTAssertTrue(app.buttons["stats.grammar.remove.\(firstMistakeID)"].exists)
+        // The expanded row can push the next summary down inside the fixed pane.
+        let second = app.staticTexts[secondID]
+        for _ in 0..<8 where !second.isHittable { pane.swipeUp() }
+        second.tap()
+        XCTAssertFalse(app.buttons["stats.grammar.remove.\(firstMistakeID)"].exists)
+        XCTAssertTrue(app.buttons["stats.grammar.remove.\(secondMistakeID)"].exists)
     }
 }

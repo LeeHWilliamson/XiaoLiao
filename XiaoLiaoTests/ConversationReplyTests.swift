@@ -258,6 +258,7 @@ final class ConversationReplyTests: XCTestCase {
         let original = try XCTUnwrap(model.messages.last)
         await model.waitForPendingReplies()
         XCTAssertEqual(model.messages.last?.replyToMessageID, original.id)
+        let oldReply = try XCTUnwrap(model.messages.last)
         model.selectMessage(original.id)
         model.perform(.edit, on: original.id)
         XCTAssertEqual(model.editingMessageID, original.id)
@@ -266,10 +267,16 @@ final class ConversationReplyTests: XCTestCase {
         let edit = try XCTUnwrap(model.messages.first { $0.logicalMessageID == original.logicalMessageID })
         XCTAssertEqual(edit.replacesMessageID, original.id)
         XCTAssertEqual(edit.modality, .written)
+        XCTAssertFalse(model.messages.contains { $0.id == oldReply.id })
+        XCTAssertTrue(model.messageVersions.contains(oldReply))
+        let pending = try XCTUnwrap(model.pendingReply?.request)
+        XCTAssertFalse(pending.messages.contains { $0.id == oldReply.id })
         await model.waitForPendingReplies()
         XCTAssertEqual(model.messages.last?.replyToMessageID, edit.id)
         XCTAssertTrue(model.messageVersions.contains(original))
         XCTAssertEqual(model.messageVersions.filter { $0.senderRole == .aiPartner }.count, 3)
+        XCTAssertEqual(model.messages.filter { $0.senderRole == .aiPartner }.count, 2)
+        XCTAssertFalse(model.messages.contains { $0.id == oldReply.id })
         let stats = try await model.statisticsSnapshot()
         XCTAssertEqual(stats.overall.practiceAttempts, 2)
         XCTAssertEqual(stats.overall.sentenceCount, 2)
@@ -1103,4 +1110,67 @@ private actor TopicSuggestionProbe {
         return .init(requestID: request.requestID, suggestionVersion: request.suggestionVersion, text: text, model: "test")
     }
     func release() { released = true; continuation?.resume(); continuation = nil }
+}
+
+extension ConversationReplyTests {
+    @MainActor
+    func testEditedPartnerReplyProjectionPersistsAndFailedEditsKeepTheOldReply() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let probe = ReplyProbe()
+        let writer = ConversationViewModel.persistent(directory: directory, textAnalyzer: { _ in nil }, replyGenerator: { try await probe.respond($0) })
+        writer.prompt = "Tea"
+        XCTAssertTrue(writer.startConversation())
+        await writer.waitForPendingReplies()
+        let id = try XCTUnwrap(writer.activeSessionID)
+        writer.draft = "I like tea."
+        XCTAssertTrue(writer.submitDraft())
+        await writer.waitForPendingReplies()
+        let original = try XCTUnwrap(writer.messages.last { $0.senderRole == .user })
+        let oldReply = try XCTUnwrap(writer.messages.last)
+
+        let failing = ConversationViewModel.persistent(store: try ConversationHistoryStore(directory: directory, allowsSave: false), textAnalyzer: { _ in nil })
+        XCTAssertTrue(failing.openConversation(id))
+        failing.selectMessage(original.id)
+        failing.perform(.edit, on: original.id)
+        failing.draft = "I prefer green tea."
+        XCTAssertFalse(failing.submitDraft())
+        XCTAssertTrue(failing.messages.contains(oldReply))
+        XCTAssertEqual(failing.draft, "I prefer green tea.")
+
+        writer.selectMessage(original.id)
+        writer.perform(.edit, on: original.id)
+        writer.draft = "I prefer green tea."
+        XCTAssertTrue(writer.submitDraft())
+        XCTAssertFalse(writer.messages.contains(oldReply))
+        XCTAssertTrue(writer.messageVersions.contains(oldReply))
+        await writer.waitForPendingReplies()
+        let reader = ConversationViewModel.persistent(directory: directory, textAnalyzer: { _ in nil })
+        XCTAssertTrue(reader.openConversation(id))
+        XCTAssertFalse(reader.messages.contains(oldReply))
+        XCTAssertTrue(reader.messageVersions.contains(oldReply))
+        XCTAssertTrue(reader.messageVersions.contains(original))
+        XCTAssertEqual(reader.messages.filter { $0.senderRole == .aiPartner }.count, 2)
+        XCTAssertEqual(reader.messageVersions.filter { $0.senderRole == .aiPartner }.count, 3)
+        XCTAssertEqual(reader.messages, writer.messages)
+        let calls = await probe.calls
+        XCTAssertFalse(calls.last?.messages.contains { $0.id == oldReply.id } ?? true)
+    }
+
+    func testSupersededPartnerReplyIsHiddenWithoutRemovingGreetingOrRefereeReply() throws {
+        let id = UUID().uuidString
+        let greeting = Message(conversationID: id, senderRole: .aiPartner, modality: .written, content: .text("Hello!"))
+        let original = Message(conversationID: id, senderRole: .user, modality: .written, content: .text("I like tea."), replyToMessageID: greeting.id)
+        let oldReply = Message(conversationID: id, senderRole: .aiPartner, modality: .written, content: .text("What tea?"), replyToMessageID: original.id)
+        let referee = Message(conversationID: id, senderRole: .system, purpose: .systemAssistance, modality: .written, content: .text("Saved context"), replyToMessageID: original.id)
+        let edited = original.edited(content: .text("I prefer green tea."))
+        let session = ConversationSession(id: id, title: "Tea", prompt: "Tea", messages: [greeting, original, oldReply, referee, edited], settings: .init())
+        XCTAssertNoThrow(try session.validate())
+        XCTAssertEqual(session.latestMessages.map(\.id), [greeting.id, edited.id, referee.id])
+        let request = try ConversationReplyRequest(session: session, replyingTo: edited)
+        XCTAssertFalse(request.messages.contains { $0.id == oldReply.id })
+        XCTAssertTrue(request.messages.contains { $0.id == referee.id })
+        XCTAssertEqual(request.messages.last?.id, edited.id)
+        XCTAssertEqual(try StatisticsCalculator.snapshot(sessions: [session]).overall.practiceAttempts, 2)
+    }
 }

@@ -46,8 +46,6 @@ struct MessageRow: View {
                     if isSelected { actionRail }
                 }
                 VStack(alignment: .leading, spacing: 8) {
-                    Text(isPartner ? strings(isGuided ? "学习助手" : "对方") : strings("我"))
-                        .font(.caption).foregroundStyle(XiaoLiaoTheme.muted)
                     if showsAudio { audioBubble } else { textBubble }
                     partnerVoiceStatus
                     detailCard
@@ -75,8 +73,6 @@ struct MessageRow: View {
         return HStack {
             if !isResponse { Spacer(minLength: 48) }
             VStack(alignment: .leading, spacing: 8) {
-                Text(isResponse ? strings("系统") : strings("对系统说"))
-                    .font(.caption)
                 SelectableMessageText(text: text, color: isResponse ? XiaoLiaoTheme.surface : XiaoLiaoTheme.systemRequestText)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .accessibilityLabel("\(isResponse ? strings("小聊系统回复") : strings("我发给小聊系统的消息"))：\(text)")
@@ -180,9 +176,8 @@ struct MessageRow: View {
 
     @ViewBuilder
     private var partnerVoiceStatus: some View {
-        if usesNaturalVoice {
+        if usesNaturalVoice && (isLoadingVoice || (viewModel.audio.speechRequest?.messageID == message.id && viewModel.audio.speechFailure != nil)) {
             VStack(alignment: .leading, spacing: 8) {
-                Text(strings("AI 生成语音")).font(.caption).foregroundStyle(XiaoLiaoTheme.muted)
                 if isLoadingVoice {
                     ProgressView(strings("正在准备语音…"))
                         .accessibilityIdentifier("voice.loading.\(message.id)")

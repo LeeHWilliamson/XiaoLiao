@@ -76,6 +76,6 @@ nonisolated struct StatisticsSnapshot: Codable, Equatable, Sendable {
     let days: [DailyStatisticsSummary]
     /// All supplied history, even when the displayed statistics use a date range or conversation scope.
     let vocabularyHistory: [VocabularyHistoryEntry]
-    /// Optional for older exported snapshots. Includes excluded mistakes for transparent restoration.
+    /// Optional for older exports. Legacy excluded findings may remain in snapshots but stay hidden in the dashboard.
     var grammarMistakes: [GrammarMistake]? = nil
 }

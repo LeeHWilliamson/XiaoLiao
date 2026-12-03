@@ -1281,15 +1281,24 @@ extension ConversationViewModel {
         return current
     }
 
-    /// Save the reporting choice before changing any visible metric. Never change the AI assessment.
-    func setGrammarMistakeExcluded(_ item: GrammarMistake, excluded: Bool) -> String? {
-        guard let current = currentMistake(item), let index = history.firstIndex(where: { $0.id == current.conversationID }) else {
+    /// Permanently delete incorrect findings in this category, preserving the
+    /// message, correct/uncertain checks, other categories and evaluated status.
+    func removeGrammarMistake(_ item: GrammarMistake) -> String? {
+        guard let current = currentMistake(item), current.includedCount > 0,
+              let index = history.firstIndex(where: { $0.id == current.conversationID }) else {
             return "This grammar finding has changed. Refresh statistics and try again."
         }
         var session = history[index]
-        let keys = Set(current.opportunities.map { GrammarMetricExclusion(observationID: current.observationID, opportunityID: $0.id) })
-        session.grammarMetricExclusions.removeAll { keys.contains($0) }
-        if excluded { session.grammarMetricExclusions.append(contentsOf: keys.sorted { $0.opportunityID < $1.opportunityID }) }
+        guard let observationIndex = session.grammarObservations.firstIndex(where: { $0.id == current.observationID }) else {
+            return "This grammar finding has changed. Refresh statistics and try again."
+        }
+        let observation = session.grammarObservations[observationIndex]
+        let deletedIDs = Set(observation.opportunities.filter {
+            $0.category.categoryID == current.category.rawValue && $0.outcome == .incorrect
+        }.map(\.id))
+        session.grammarObservations[observationIndex] = GrammarObservation(metadata: observation.metadata,
+            opportunities: observation.opportunities.filter { !deletedIDs.contains($0.id) })
+        session.grammarMetricExclusions.removeAll { $0.observationID == observation.id && deletedIDs.contains($0.opportunityID) }
         do {
             try session.validate()
             let saved: ConversationSession
@@ -1298,18 +1307,20 @@ extension ConversationViewModel {
                 saved = try historyStore.save(session)
             } else { saved = session }
             history[index] = saved
+            if activeSessionID == saved.id { grammarObservations = saved.grammarObservations }
             grammarStatisticsRevision += 1
             return nil
         } catch {
-            return "The metric change could not be saved. Your previous scores and messages are unchanged. Check storage and retry."
+            return "The mistake could not be removed. Your previous scores and messages are unchanged. Check storage and retry."
         }
     }
 
     /// Open a reviewable, linked referee draft. A deliberate Send starts the request.
     func prepareGrammarDiscussion(_ item: GrammarMistake, isEnglish: Bool = false) -> String? {
-        guard let current = currentMistake(item) else {
+        guard let current = currentMistake(item), current.includedCount > 0 else {
             return "This grammar finding has changed. Refresh statistics and try again."
         }
+        let findings = current.opportunities.filter { !current.excludedOpportunityIDs.contains($0.id) }
         guard draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, editingMessageID == nil, !audio.hasDraft else {
             return "Finish or clear your current draft or recording before starting a grammar discussion."
         }
@@ -1319,7 +1330,7 @@ extension ConversationViewModel {
         let strings = AppStrings(isEnglish: isEnglish)
         var lines = [strings("请帮我理解下面的语法建议。如果原意不明确，请先问我。仅讨论这条消息，不调整对话设置。"),
             strings("原句：\n\(current.text)"), strings("语法类别：\(strings(current.category.title))")]
-        for finding in current.opportunities {
+        for finding in findings {
             if let range = finding.textSpan.range(in: current.text) { lines.append(strings("原文片段：\(String(current.text[range]))")) }
             if let suggestion = finding.suggestedCorrection { lines.append(strings("建议修改：\(suggestion)")) }
             if let explanation = finding.explanation { lines.append(strings("分析说明：\(explanation)")) }
@@ -1330,7 +1341,7 @@ extension ConversationViewModel {
         }
         let reference = GuidedLearningSource(conversationID: current.conversationID, messageID: current.messageID,
             messageRevision: current.messageRevision, observationID: current.observationID, category: current.category,
-            opportunityIDs: current.opportunities.map(\.id))
+            opportunityIDs: findings.map(\.id))
         guard createConversation(kind: .guidedLearning, topic: text, title: strings("语法辅导") + " · " + strings(current.category.title),
             learningSource: reference, requestGreeting: false) else {
             return "The guided learning conversation could not be saved. Your previous conversation and draft are unchanged."

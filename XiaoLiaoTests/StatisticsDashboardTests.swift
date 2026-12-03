@@ -156,3 +156,77 @@ final class StatisticsDashboardTests: XCTestCase {
             grammarObservations: [.init(metadata: metadata(".grammar"), opportunities: opportunities)], textAnalyses: [analysis])
     }
 }
+
+extension StatisticsDashboardTests {
+    func testDateFiltersUseLocalTodayAndRollingThirtyDayCalendarArithmetic() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "America/Chicago"))
+        let now = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 3, hour: 14, minute: 15)))
+        let today = try XCTUnwrap(StatisticsDateFilter.today.interval(relativeTo: now, calendar: calendar))
+        XCTAssertEqual(today.start, calendar.startOfDay(for: now))
+        XCTAssertEqual(today.end, calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: now)))
+        let recent = try XCTUnwrap(StatisticsDateFilter.past30Days.interval(relativeTo: now, calendar: calendar))
+        XCTAssertEqual(recent.end, now)
+        XCTAssertEqual(calendar.dateComponents([.day], from: recent.start, to: now).day, 30)
+        XCTAssertEqual(calendar.component(.hour, from: recent.start), 14)
+        XCTAssertNil(StatisticsDateFilter.allTime.interval(relativeTo: now, calendar: calendar))
+        let dstDay = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 3, day: 8, hour: 12)))
+        XCTAssertEqual(try XCTUnwrap(StatisticsDateFilter.today.interval(relativeTo: dstDay, calendar: calendar)).duration, 23 * 3600)
+    }
+
+    @MainActor
+    func testCategoryAndDateChangesCollapseTheSingleExpandedMistake() throws {
+        let report = try snapshot([session(day: 0, tense: [.incorrect], articles: [.incorrect]),
+                                     session(day: 1, tense: [.incorrect], articles: [.incorrect])])
+        let model = StatisticsDashboardModel(snapshot: report)
+        let rows = model.selectedMistakes
+        XCTAssertEqual(rows.count, 2)
+        model.expandMistake(rows[0].id)
+        XCTAssertEqual(model.expandedMistakeID, rows[0].id)
+        model.expandMistake(rows[1].id)
+        XCTAssertEqual(model.expandedMistakeID, rows[1].id)
+        model.selectedCategory = .articles
+        XCTAssertNil(model.expandedMistakeID)
+        model.expandMistake(model.selectedMistakes.first?.id)
+        XCTAssertNotNil(model.expandedMistakeID)
+        model.selectDateFilter(.past30Days)
+        XCTAssertNil(model.expandedMistakeID)
+        XCTAssertEqual(model.state, .loading)
+        XCTAssertEqual(model.selectedCategory, .articles)
+        XCTAssertEqual(model.dateFilter, .past30Days)
+    }
+
+    @MainActor
+    func testDateFilterImmediatelyRejectsAnOlderInFlightResult() async throws {
+        let model = StatisticsDashboardModel()
+        let report = try snapshot([])
+        let started = expectation(description: "Old scope loading")
+        var continuation: CheckedContinuation<StatisticsSnapshot, Never>?
+        let pending = Task { @MainActor in
+            await model.load { await withCheckedContinuation { continuation = $0; started.fulfill() } }
+        }
+        await fulfillment(of: [started], timeout: 2)
+        model.selectDateFilter(.today)
+        continuation?.resume(returning: report)
+        await pending.value
+        XCTAssertEqual(model.state, .loading)
+        XCTAssertEqual(model.dateFilter, .today)
+        await model.load { report }
+        XCTAssertEqual(model.state, .loaded(report))
+    }
+}
+
+extension StatisticsDashboardTests {
+    @MainActor
+    func testLegacyExcludedRowsStayHiddenAndCannotExpand() throws {
+        var value = session(day: 0, tense: [.incorrect], articles: [])
+        let raw = try snapshot([value])
+        let item = try XCTUnwrap(raw.grammarMistakes?.first)
+        value.grammarMetricExclusions = item.opportunities.map { .init(observationID: item.observationID, opportunityID: $0.id) }
+        let model = StatisticsDashboardModel(snapshot: try snapshot([value]))
+        XCTAssertTrue(model.selectedMistakes.isEmpty)
+        XCTAssertEqual(model.selectedMetric?.incorrect, 0)
+        model.expandMistake(item.id)
+        XCTAssertNil(model.expandedMistakeID)
+    }
+}

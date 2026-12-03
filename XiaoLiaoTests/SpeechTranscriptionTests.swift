@@ -126,12 +126,14 @@ final class SpeechTranscriptionTests: XCTestCase {
         let originalID = try XCTUnwrap(model.messages.last?.id)
         await finish(model)
         let original = try XCTUnwrap(model.messages.first { $0.id == originalID })
+        let oldReply = try XCTUnwrap(model.messages.last { $0.senderRole == .aiPartner })
         model.selectMessage(originalID)
         model.perform(.edit, on: originalID)
         // Cancel the injected-denied microphone task, retaining the editor ID.
         model.audio.cancelDraft()
         let replacement = try makeClip(in: directory)
         XCTAssertTrue(model.commitRecording(replacement, in: sessionID, replacing: originalID))
+        XCTAssertFalse(model.messages.contains { $0.id == oldReply.id })
         await finish(model)
         let versions = model.messageVersions.filter { $0.logicalMessageID == original.logicalMessageID }
         XCTAssertEqual(versions.count, 2)
@@ -142,6 +144,10 @@ final class SpeechTranscriptionTests: XCTestCase {
         XCTAssertEqual(versions[1].modality, .spoken)
         XCTAssertTrue(FileManager.default.fileExists(atPath: originalClip.url.path))
         XCTAssertEqual(model.messages.last?.replyToMessageID, versions[1].id)
+        XCTAssertFalse(model.messages.contains { $0.id == oldReply.id })
+        XCTAssertTrue(model.messageVersions.contains(oldReply))
+        let requests = await probe.replyRequests
+        XCTAssertFalse(requests.last?.messages.contains { $0.id == oldReply.id } ?? true)
         let report = try await model.statisticsSnapshot()
         XCTAssertEqual(report.overall.practiceAttempts, 2)
         XCTAssertEqual(report.overall.wordCount, 8)

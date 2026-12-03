@@ -398,7 +398,7 @@ extension StatisticsTests {
     }
 
     @MainActor
-    func testExclusionSavesRestoresAndRejectsStaleEvaluationWithoutChangingMessages() throws {
+    func testPermanentRemovalPersistsDeletesEntryAndPreservesMessagesAndOtherCategories() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let session = metricEvidenceSession()
@@ -406,23 +406,34 @@ extension StatisticsTests {
         _ = try store.save(session)
         let model = ConversationViewModel.persistent(store: store, textAnalyzer: { _ in nil })
         XCTAssertTrue(model.openConversation(session.id))
-        let item = try XCTUnwrap(StatisticsCalculator.snapshot(sessions: model.history).grammarMistakes?.first { $0.category == .subjectVerbAgreement })
+        let before = try StatisticsCalculator.snapshot(sessions: model.history)
+        let item = try XCTUnwrap(before.grammarMistakes?.first { $0.category == .subjectVerbAgreement })
         let messages = model.messageVersions
+        let original = session.grammarObservations[0]
         model.draft = "Keep this draft"
-        XCTAssertNil(model.setGrammarMistakeExcluded(item, excluded: true))
-        XCTAssertEqual(try store.load()[0].grammarMetricExclusions.count, 2)
+        XCTAssertNil(model.removeGrammarMistake(item))
+        let saved = try store.load()
+        XCTAssertTrue(saved[0].grammarMetricExclusions.isEmpty)
+        XCTAssertEqual(saved[0].messages, messages)
         XCTAssertEqual(model.messageVersions, messages)
         XCTAssertEqual(model.draft, "Keep this draft")
-        XCTAssertNil(model.setGrammarMistakeExcluded(item, excluded: false))
-        XCTAssertTrue(try store.load()[0].grammarMetricExclusions.isEmpty)
-        XCTAssertNil(model.setGrammarMistakeExcluded(item, excluded: true))
-        XCTAssertTrue(model.recordGrammarObservation(metricEvidenceObservation(session.messages[0])))
-        XCTAssertTrue(model.history[0].grammarMetricExclusions.isEmpty)
-        XCTAssertNotNil(model.setGrammarMistakeExcluded(item, excluded: true))
+        let remaining = original.opportunities.filter { $0.category.categoryID != item.category.rawValue || $0.outcome != .incorrect }
+        XCTAssertEqual(saved[0].grammarObservations[0].opportunities, remaining)
+        XCTAssertEqual(model.grammarObservations[0].opportunities, remaining)
+        let report = try StatisticsCalculator.snapshot(sessions: saved)
+        XCTAssertFalse(report.grammarMistakes?.contains { $0.id == item.id } ?? true)
+        XCTAssertEqual(report.overall.grammar.first { $0.category == .subjectVerbAgreement }?.incorrect, 0)
+        XCTAssertEqual(report.overall.grammar.first { $0.category == .subjectVerbAgreement }?.correct, 1)
+        XCTAssertEqual(report.overall.practiceAttempts, before.overall.practiceAttempts)
+        XCTAssertEqual(report.overall.grammarEvaluatedAttempts, before.overall.grammarEvaluatedAttempts)
+        XCTAssertEqual(report.overall.grammar.first { $0.category == .verbTense }, before.overall.grammar.first { $0.category == .verbTense })
+        XCTAssertNotNil(model.removeGrammarMistake(item)) // No restore/upsert or repeat deletion.
+        let reader = ConversationViewModel.persistent(store: try ConversationHistoryStore(directory: directory), textAnalyzer: { _ in nil })
+        XCTAssertEqual(reader.history[0].grammarObservations[0].opportunities, remaining)
     }
 
     @MainActor
-    func testFailedExclusionSaveKeepsMetricsAndOtherAlertsIntact() throws {
+    func testFailedRemovalSaveKeepsMetricsAndOtherAlertsIntact() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let session = metricEvidenceSession()
@@ -432,7 +443,7 @@ extension StatisticsTests {
         let item = try XCTUnwrap(StatisticsCalculator.snapshot(sessions: model.history).grammarMistakes?.first)
         let before = model.history
         model.storageIssue = .init(message: "Keep this alert")
-        XCTAssertNotNil(model.setGrammarMistakeExcluded(item, excluded: true))
+        XCTAssertNotNil(model.removeGrammarMistake(item))
         XCTAssertEqual(model.history, before)
         XCTAssertEqual(model.storageIssue?.message, "Keep this alert")
         XCTAssertTrue(try store.load()[0].grammarMetricExclusions.isEmpty)
@@ -521,5 +532,66 @@ private actor GrammarDiscussionProbe {
             kind: request.kind, text: "Let us discuss this.", settings: request.kind == .guidedLearning ? request.settings : settings, model: "test", promptVersion: "test",
             conversationAdjustments: request.kind == .guidedLearning ? request.conversationAdjustments : "Unexpected adjustment",
             explicitSettingKeys: request.kind == .guidedLearning ? request.explicitSettingKeys : [.tone])
+    }
+}
+
+extension StatisticsTests {
+    @MainActor
+    func testRemovalOfTheLastMistakeKeepsEvaluatedEmptyResultAndDoesNotQueueBackfill() throws {
+        var session = metricEvidenceSession()
+        let observation = session.grammarObservations[0]
+        session.grammarObservations = [GrammarObservation(metadata: observation.metadata,
+            opportunities: observation.opportunities.filter { $0.id == "tense" })]
+        let model = ConversationViewModel(history: [session], textAnalyzer: { _ in nil })
+        XCTAssertTrue(model.openConversation(session.id))
+        let item = try XCTUnwrap(StatisticsCalculator.snapshot(sessions: model.history).grammarMistakes?.first)
+        XCTAssertNil(model.removeGrammarMistake(item))
+        XCTAssertEqual(model.history[0].grammarObservations.count, 1)
+        XCTAssertTrue(model.history[0].grammarObservations[0].opportunities.isEmpty)
+        XCTAssertEqual(model.history[0].grammarObservations[0].metadata, observation.metadata)
+        XCTAssertTrue(model.history[0].grammarEvaluationJobs.isEmpty)
+        let report = try StatisticsCalculator.snapshot(sessions: model.history)
+        XCTAssertEqual(report.overall.grammarEvaluatedAttempts, 1)
+        XCTAssertEqual(report.overall.practiceAttempts, 1)
+        XCTAssertTrue(report.grammarMistakes?.isEmpty == true)
+        XCTAssertNil(report.overall.grammar.first { $0.category == .verbTense }?.accuracy)
+    }
+
+    @MainActor
+    func testRemovalRejectsStaleEvaluationAndCleansOnlyItsLegacyExclusionLinks() throws {
+        var session = metricEvidenceSession()
+        let source = try XCTUnwrap(StatisticsCalculator.snapshot(sessions: [session]).grammarMistakes?.first { $0.category == .subjectVerbAgreement })
+        session.grammarMetricExclusions = [.init(observationID: source.observationID, opportunityID: "wrong-1")]
+        let model = ConversationViewModel(history: [session], textAnalyzer: { _ in nil })
+        let item = try XCTUnwrap(StatisticsCalculator.snapshot(sessions: model.history).grammarMistakes?.first { $0.category == .subjectVerbAgreement })
+        XCTAssertNil(model.removeGrammarMistake(item))
+        XCTAssertTrue(model.history[0].grammarMetricExclusions.isEmpty)
+        XCTAssertFalse(model.history[0].grammarObservations[0].opportunities.contains { $0.category.categoryID == item.category.rawValue && $0.outcome == .incorrect })
+        let tense = try XCTUnwrap(StatisticsCalculator.snapshot(sessions: model.history).grammarMistakes?.first)
+        XCTAssertTrue(model.recordGrammarObservation(metricEvidenceObservation(session.messages[0])))
+        let before = model.history
+        XCTAssertNotNil(model.removeGrammarMistake(tense))
+        XCTAssertEqual(model.history, before)
+    }
+
+    func testDateFilterIntervalsScopeMistakesAndMetricsTogetherAtBothBoundaries() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "America/Chicago"))
+        let now = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 3, hour: 12)))
+        let range = try XCTUnwrap(StatisticsDateFilter.past30Days.interval(relativeTo: now, calendar: calendar))
+        let before = metricEvidenceSession(at: range.start.addingTimeInterval(-1))
+        let start = metricEvidenceSession(at: range.start)
+        let recent = metricEvidenceSession(at: now.addingTimeInterval(-1))
+        let end = metricEvidenceSession(at: range.end)
+        let sessions = [before, start, recent, end]
+        let report = try StatisticsCalculator.snapshot(sessions: sessions, interval: range, calendar: calendar)
+        XCTAssertEqual(report.overall.practiceAttempts, 2)
+        XCTAssertEqual(Set(report.grammarMistakes?.map(\.messageID) ?? []), [start.messages[0].id, recent.messages[0].id])
+        XCTAssertEqual(report.overall.grammar.first { $0.category == .subjectVerbAgreement }?.incorrect, 4)
+        let scoped = try StatisticsCalculator.snapshot(sessions: sessions, interval: range, calendar: calendar, conversationID: start.id)
+        XCTAssertEqual(scoped.overall.practiceAttempts, 1)
+        XCTAssertEqual(Set(scoped.grammarMistakes?.map(\.messageID) ?? []), [start.messages[0].id])
+        let all = try StatisticsCalculator.snapshot(sessions: sessions)
+        XCTAssertEqual(all.overall.practiceAttempts, 4)
     }
 }

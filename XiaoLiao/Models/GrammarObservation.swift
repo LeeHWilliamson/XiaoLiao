@@ -73,7 +73,7 @@ nonisolated struct GrammarObservation: Identifiable, Codable, Equatable, Sendabl
     }
 }
 
-/// A reversible reporting choice. The original AI finding remains unchanged.
+/// Legacy reporting exclusion retained for version-2 history compatibility. New UI removals delete findings.
 nonisolated struct GrammarMetricExclusion: Codable, Equatable, Hashable, Sendable {
     let observationID: String
     let opportunityID: String

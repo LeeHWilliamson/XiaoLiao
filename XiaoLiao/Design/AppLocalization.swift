@@ -88,6 +88,24 @@ nonisolated struct AppStrings: Sendable {
     }.sorted { $0.specificity > $1.specificity }
 
     private static let english: [String: String] = [
+        "今天": "Today",
+        "过去30天": "Past 30 days",
+        "全部时间": "All time",
+        "日期范围": "Date range",
+        "语法分析": "Grammar analysis",
+        "— 表示尚无可评分结果，不代表零分。": "A dash means no scored results, not a zero.",
+        "{0} · 错误记录": "{0} · Mistakes",
+        "错误总数：{0}": "Total errors: {0}",
+        "当前范围没有本类别的错误记录。": "No mistakes in this category for this period.",
+        "从记录中移除": "Remove from record",
+        "从记录中移除？": "Remove from record?",
+        "这会永久移除这条消息在“{0}”中的错误记录，并更新统计。原始对话消息会保留。此操作无法撤销。": "Permanently remove this message’s {0} mistakes and update statistics? The conversation message will be kept. This cannot be undone.",
+        "动词时态表示动作或状态发生的时间。": "Verb tense expresses when an action or state happens.",
+        "时态一致性是指句子或相邻分句之间的时态关系符合事件的时间顺序。": "Tense consistency means the tenses across a sentence or neighboring clauses match the order and timing of events.",
+        "冠词 a、an 和 the 帮助说明名词是泛指还是特指，也包括不使用冠词的情况。": "Articles a, an, and the indicate whether a noun is general or specific. Sometimes no article is needed.",
+        "介词用于表达时间、地点、方向和其他关系，例如 in、on 和 at。": "Prepositions such as in, on, and at express time, place, direction, and other relationships.",
+        "主谓一致是指动词形式与主语的人称和单复数相匹配。": "Subject–verb agreement means the verb form matches the subject’s person and number.",
+
         "正在生成话题…": "Generating topic…",
         "示例话题": "Example topic",
         "AI 会参考当前话题和已保存的学习偏好；生成后可继续修改。": "AI uses your current topic and saved learning preferences. You can edit the suggestion.",
