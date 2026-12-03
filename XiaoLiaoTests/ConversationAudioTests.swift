@@ -577,7 +577,7 @@ extension ConversationAudioTests {
         object.removeValue(forKey: "partnerVoice")
         let legacy = try JSONDecoder().decode(ConversationSession.self, from: JSONSerialization.data(withJSONObject: object))
         XCTAssertEqual(legacy.partnerVoice, .defaultVoice)
-        object["partnerVoice"] = "ELEVENLABS_VOICE_ID_BRITISH_MALE"
+        object["partnerVoice"] = "ELEVENLABS_VOICE_ID_MALE_BRITISH"
         XCTAssertThrowsError(try JSONDecoder().decode(ConversationSession.self, from: JSONSerialization.data(withJSONObject: object)))
     }
 

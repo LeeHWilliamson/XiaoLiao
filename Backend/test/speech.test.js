@@ -7,12 +7,12 @@ import { ConversationGateway } from "../src/worker.js";
 const request = (text = "Hello tea.") => ({ requestID: crypto.randomUUID(), conversationID: crypto.randomUUID(),
   messageID: crypto.randomUUID(), messageRevision: 1, text, speechVersion: SPEECH_VERSION, voice: "americanFemale" });
 const voiceVariables = {
-  americanMale: "ELEVENLABS_VOICE_ID_AMERICAN_MALE", americanFemale: "ELEVENLABS_VOICE_ID_AMERICAN_FEMALE",
-  britishMale: "ELEVENLABS_VOICE_ID_BRITISH_MALE", britishFemale: "ELEVENLABS_VOICE_ID_BRITISH_FEMALE"
+  americanMale: "ELEVENLABS_VOICE_ID_MALE_AMERICAN", americanFemale: "ELEVENLABS_VOICE_ID_FEMALE_AMERICAN",
+  britishMale: "ELEVENLABS_VOICE_ID_MALE_BRITISH", britishFemale: "ELEVENLABS_VOICE_ID_FEMALE_BRITISH"
 };
 const env = { ELEVENLABS_API_KEY: "private-test-key",
-  ELEVENLABS_VOICE_ID_AMERICAN_MALE: "aaaaaaaaaaaaaaaaaaaa", ELEVENLABS_VOICE_ID_AMERICAN_FEMALE: "21m00Tcm4TlvDq8ikWAM",
-  ELEVENLABS_VOICE_ID_BRITISH_MALE: "bbbbbbbbbbbbbbbbbbbb", ELEVENLABS_VOICE_ID_BRITISH_FEMALE: "cccccccccccccccccccc" };
+  ELEVENLABS_VOICE_ID_MALE_AMERICAN: "aaaaaaaaaaaaaaaaaaaa", ELEVENLABS_VOICE_ID_FEMALE_AMERICAN: "21m00Tcm4TlvDq8ikWAM",
+  ELEVENLABS_VOICE_ID_MALE_BRITISH: "bbbbbbbbbbbbbbbbbbbb", ELEVENLABS_VOICE_ID_FEMALE_BRITISH: "cccccccccccccccccccc" };
 const alignment = text => ({ characters: Array.from(text),
   character_start_times_seconds: Array.from(text, (_, i) => i / 10),
   character_end_times_seconds: Array.from(text, (_, i) => (i + 1) / 10) });
@@ -27,7 +27,7 @@ test("speech accepts exact bounded versions, stripping caller-selected voices, m
   assert.deepEqual(validateSpeechRequest({ ...value, model: "evil", voiceID: "evil", messages: ["secret"] }), value);
   for (const patch of [{ requestID: "bad" }, { messageID: "bad" }, { conversationID: "bad" }, { messageRevision: 0 },
     { messageRevision: 1.5 }, { messageRevision: Number.MAX_SAFE_INTEGER + 1 }, { text: " " }, { text: "a".repeat(2001) },
-    { text: "🐢".repeat(1001) }, { text: "\ud800" }, { speechVersion: "future" }, { voice: "evil" }, { voice: null }, { voice: ["americanFemale"] }, { voice: {} }, { voice: "__proto__" }, { voice: "constructor" }, { voice: "ELEVENLABS_VOICE_ID_BRITISH_MALE" }]) {
+    { text: "🐢".repeat(1001) }, { text: "\ud800" }, { speechVersion: "future" }, { voice: "evil" }, { voice: null }, { voice: ["americanFemale"] }, { voice: {} }, { voice: "__proto__" }, { voice: "constructor" }, { voice: "ELEVENLABS_VOICE_ID_MALE_BRITISH" }]) {
     assert.throws(() => validateSpeechRequest({ ...value, ...patch }));
   }
 });
@@ -59,7 +59,7 @@ test("missing, normalized-only, mismatched, overlapping, nonfinite and out-of-bo
 test("speech calls only the fixed ElevenLabs endpoint, sends only text and server model, and returns original timing", async () => {
   const value = request("  I have 2 teas. 🐢");
   const result = await generateSpeech(value, env, async (url, options) => {
-    assert.equal(url, `https://api.elevenlabs.io/v1/text-to-speech/${env.ELEVENLABS_VOICE_ID_AMERICAN_FEMALE}/with-timestamps?output_format=mp3_44100_128`);
+    assert.equal(url, `https://api.elevenlabs.io/v1/text-to-speech/${env.ELEVENLABS_VOICE_ID_FEMALE_AMERICAN}/with-timestamps?output_format=mp3_44100_128`);
     assert.equal(options.headers["xi-api-key"], env.ELEVENLABS_API_KEY);
     assert.deepEqual(JSON.parse(options.body), { text: value.text, model_id: "eleven_flash_v2_5" });
     return Response.json(output(value.text));
@@ -73,7 +73,7 @@ test("speech calls only the fixed ElevenLabs endpoint, sends only text and serve
 
 test("speech fails closed for configuration and sanitizes provider failures, malformed audio and response size", async () => {
   const value = request();
-  for (const config of [{}, { ...env, ELEVENLABS_VOICE_ID_AMERICAN_FEMALE: "../evil" }, { ...env, ELEVENLABS_MODEL: "caller-model" }]) {
+  for (const config of [{}, { ...env, ELEVENLABS_VOICE_ID_FEMALE_AMERICAN: "../evil" }, { ...env, ELEVENLABS_MODEL: "caller-model" }]) {
     await assert.rejects(generateSpeech(value, config, async () => { throw Error("must not call"); }), e => e.code === "speech_not_configured");
   }
   await assert.rejects(generateSpeech(value, env, async () => new Response("private source and key", { status: 401 })), e => !e.message.includes("private source"));
@@ -177,7 +177,7 @@ test("all four public choices resolve only to their matching server variables an
 test("a missing selected voice fails without substituting a different voice or charging", async t => {
   let calls = 0;
   t.mock.method(globalThis, "fetch", async (_, options) => { calls++; return Response.json(output(JSON.parse(options.body).text)); });
-  const app = setup(); delete app.env.ELEVENLABS_VOICE_ID_BRITISH_MALE;
+  const app = setup(); delete app.env.ELEVENLABS_VOICE_ID_MALE_BRITISH;
   assert.equal((await app.send(post({ ...request(), voice: "britishMale" }))).status, 503);
   assert.equal(calls, 0);
   assert.equal(app.storage.values.has("limits"), false);

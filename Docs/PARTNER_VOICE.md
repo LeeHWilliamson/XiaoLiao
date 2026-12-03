@@ -10,10 +10,10 @@ From the repository's `Backend/` directory, run these commands in your own termi
 
 ```sh
 npx wrangler secret put ELEVENLABS_API_KEY
-npx wrangler secret put ELEVENLABS_VOICE_ID_AMERICAN_MALE
-npx wrangler secret put ELEVENLABS_VOICE_ID_AMERICAN_FEMALE
-npx wrangler secret put ELEVENLABS_VOICE_ID_BRITISH_MALE
-npx wrangler secret put ELEVENLABS_VOICE_ID_BRITISH_FEMALE
+npx wrangler secret put ELEVENLABS_VOICE_ID_MALE_AMERICAN
+npx wrangler secret put ELEVENLABS_VOICE_ID_FEMALE_AMERICAN
+npx wrangler secret put ELEVENLABS_VOICE_ID_MALE_BRITISH
+npx wrangler secret put ELEVENLABS_VOICE_ID_FEMALE_BRITISH
 ```
 
 Paste the API key into the first prompt, and the matching voice ID from the ElevenLabs voice page into each remaining prompt. The key name remains `ELEVENLABS_API_KEY`. If these five values are already configured, only the deployment/client rebuild are needed. Use a voice your account permits through the API, with Text to Speech permission on the key. A funded account does not grant access to every voice. Do not paste the key into chat, Swift, `wrangler.jsonc`, screenshots, logs, Git or a bundled configuration. If provisioning from the Cloudflare dashboard, add those names as Worker secrets instead.
@@ -35,10 +35,10 @@ Conversation Settings offers a two-column Partner voice section (vertical at acc
 
 | Button | Public request value | Worker variable |
 | --- | --- | --- |
-| American English · Male | `americanMale` | `ELEVENLABS_VOICE_ID_AMERICAN_MALE` |
-| American English · Female | `americanFemale` | `ELEVENLABS_VOICE_ID_AMERICAN_FEMALE` |
-| British English · Male | `britishMale` | `ELEVENLABS_VOICE_ID_BRITISH_MALE` |
-| British English · Female | `britishFemale` | `ELEVENLABS_VOICE_ID_BRITISH_FEMALE` |
+| American English · Male | `americanMale` | `ELEVENLABS_VOICE_ID_MALE_AMERICAN` |
+| American English · Female | `americanFemale` | `ELEVENLABS_VOICE_ID_FEMALE_AMERICAN` |
+| British English · Male | `britishMale` | `ELEVENLABS_VOICE_ID_MALE_BRITISH` |
+| British English · Female | `britishFemale` | `ELEVENLABS_VOICE_ID_FEMALE_BRITISH` |
 
 The initial/legacy default is American female. Selecting a voice saves it on the current session, then remembers it as the default for new chats. Reopening an older chat restores that chat's choice without changing the new-chat preference. A failed history save changes neither. Missing `partnerVoice` decodes as the default under the existing version-2 history payload; unknown choices fail instead of resetting storage. Voice is separate from model-controlled tone/vocabulary/replyLength, so AI text replies cannot overwrite it.
 
