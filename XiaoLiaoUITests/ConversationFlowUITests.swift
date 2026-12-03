@@ -340,7 +340,7 @@ final class ConversationFlowUITests: XCTestCase {
         XCTAssertTrue(learnerTranslation.exists)
         XCTAssertFalse(app.buttons["action.\(learnerID).play"].isEnabled)
         learnerTranslation.tap()
-        XCTAssertTrue(app.textViews.matching(NSPredicate(format: "value == %@", "我今天喝了杯咖啡")).firstMatch.exists)
+        XCTAssertTrue(app.textViews.matching(NSPredicate(format: "value == %@", "你喜欢海龟吗？")).firstMatch.exists)
         audio.tap()
         XCTAssertFalse(learnerTranslation.exists)
         XCTAssertTrue(transcript.exists)

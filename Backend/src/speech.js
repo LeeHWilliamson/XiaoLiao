@@ -3,10 +3,10 @@ import { APIError } from "./provider.js";
 export const SPEECH_VERSION = "elevenlabs-partner-v2";
 const LEGACY_SPEECH_VERSION = "elevenlabs-partner-v1";
 const VOICE_VARIABLES = Object.freeze({
-  americanMale: "ELEVENLABS_VOICE_ID_MALE_AMERICAN",
-  americanFemale: "ELEVENLABS_VOICE_ID_FEMALE_AMERICAN",
-  britishMale: "ELEVENLABS_VOICE_ID_MALE_BRITISH",
-  britishFemale: "ELEVENLABS_VOICE_ID_FEMALE_BRITISH"
+  americanMale: "ELEVEN_LABS_VOICE_ID_MALE_AMERICAN",
+  americanFemale: "ELEVEN_LABS_VOICE_ID_FEMALE_AMERICAN",
+  britishMale: "ELEVEN_LABS_VOICE_ID_MALE_BRITISH",
+  britishFemale: "ELEVEN_LABS_VOICE_ID_FEMALE_BRITISH"
 });
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export function validateSpeechRequest(value) {

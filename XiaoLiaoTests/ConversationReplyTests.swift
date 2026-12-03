@@ -583,13 +583,15 @@ private actor ReplyProbe {
 }
 
 extension ConversationReplyTests {
-    func testTranslationContractsAcceptTypedAndTranscribedLearnerVersionsOnly() throws {
+    func testTranslationContractsAcceptLearnerAndChatPartnerTextVersions() throws {
         let id = UUID().uuidString
         let typed = Message(conversationID: id, senderRole: .user, modality: .written, content: .text("I ordered tea."))
         let request = try XCTUnwrap(MessageTranslationRequest(message: typed))
         XCTAssertEqual(request.text, "I ordered tea.")
         XCTAssertEqual(request.textSource, .messageText)
         XCTAssertTrue(request.matches(typed))
+        let partner = Message(conversationID: id, senderRole: .aiPartner, modality: .written, content: .text("Would you like tea?"))
+        XCTAssertNotNil(MessageTranslationRequest(message: partner))
         let audio = Message(conversationID: id, senderRole: .user, modality: .spoken,
             content: .audio(.init(storageKey: UUID().uuidString + ".caf", durationSeconds: 2)))
         XCTAssertNil(MessageTranslationRequest(message: audio))
@@ -597,7 +599,7 @@ extension ConversationReplyTests {
         XCTAssertEqual(MessageTranslationRequest(message: recognized)?.textSource, .speechTranscription)
         XCTAssertEqual(MessageTranslationRequest(message: recognized)?.text, "I ordered coffee.")
         for excluded in [
-            Message(conversationID: id, senderRole: .aiPartner, modality: .written, content: .text("Hello")),
+            Message(conversationID: id, senderRole: .aiPartner, purpose: .guidedLearning, modality: .written, content: .text("Hello")),
             Message(conversationID: id, senderRole: .user, purpose: .systemAssistance, modality: .written, content: .text("Simpler")),
             Message(conversationID: id, senderRole: .user, modality: .written, content: .text("Hello"), status: .failed),
             Message(conversationID: id, senderRole: .user, modality: .written, content: .text("Hello"), origin: .fixture),
@@ -735,11 +737,12 @@ nonisolated private func translationResponse(_ request: MessageTranslationReques
 private actor TranslationProbe {
     var calls: [MessageTranslationRequest] = []
     let failFirst: Bool
-    init(failFirst: Bool = false) { self.failFirst = failFirst }
+    let text: String
+    init(failFirst: Bool = false, text: String = "我点了茶。") { self.failFirst = failFirst; self.text = text }
     func translate(_ request: MessageTranslationRequest) throws -> MessageTranslationResponse {
         calls.append(request)
         if failFirst && calls.count == 1 { throw ConversationReplyError.unavailable }
-        return translationResponse(request)
+        return translationResponse(request, text: text)
     }
 }
 
@@ -939,4 +942,165 @@ extension ConversationReplyTests {
         let wire = String(decoding: try JSONEncoder().encode(try XCTUnwrap(pending)), as: UTF8.self)
         XCTAssertFalse(wire.contains("britishFemale")) // Playback choice never enters the text model request.
     }
+}
+
+extension ConversationReplyTests {
+    @MainActor
+    func testLiveTopicSuggestionsAreExplicitDeduplicatedAndRememberRecentSuggestions() async throws {
+        let probe = TopicSuggestionProbe()
+        let preferences = LearningPreferencesStore()
+        try preferences.save("我喜欢旅行。")
+        let model = ConversationViewModel(history: [], learningPreferences: preferences, promptGenerator: { try await probe.suggest($0) })
+        XCTAssertTrue(model.usesLivePromptSuggestions)
+        let first = model.suggestPrompt()
+        XCTAssertTrue(model.isSuggestingPrompt)
+        XCTAssertNil(model.suggestPrompt())
+        await first?.value
+        XCTAssertFalse(model.isSuggestingPrompt)
+        XCTAssertTrue(model.prompt.contains("咖啡店"))
+        XCTAssertTrue(model.canStart)
+        let original = model.prompt
+        let second = model.suggestPrompt()
+        await second?.value
+        XCTAssertNotEqual(model.prompt, original)
+        let calls = await probe.calls
+        XCTAssertEqual(calls.count, 2)
+        XCTAssertEqual(calls[0].currentPrompt, "")
+        XCTAssertEqual(calls[0].overallPreferences, "我喜欢旅行。")
+        XCTAssertTrue(calls[0].recentTopics.isEmpty)
+        XCTAssertEqual(calls[1].currentPrompt, original)
+        XCTAssertEqual(calls[1].recentTopics, [original])
+        XCTAssertNotEqual(calls[0].requestID, calls[1].requestID)
+        XCTAssertTrue(model.history.isEmpty)
+        XCTAssertTrue(model.messages.isEmpty)
+        XCTAssertNil(model.activeSessionID)
+        XCTAssertNil(model.pendingReply)
+    }
+
+    @MainActor
+    func testLateTopicNeverOverwritesManualEditsEvenWhenTextIsChangedBack() async throws {
+        let started = expectation(description: "Topic is in flight")
+        let probe = TopicSuggestionProbe(pause: true, onStart: { started.fulfill() })
+        let model = ConversationViewModel(history: [], promptGenerator: { try await probe.suggest($0) })
+        model.prompt = "旅行"
+        model.draft = "Keep this draft"
+        let pending = model.suggestPrompt()
+        await fulfillment(of: [started], timeout: 2)
+        model.prompt = "我的手动修改"
+        model.prompt = "旅行"
+        await probe.release()
+        await pending?.value
+        XCTAssertEqual(model.prompt, "旅行")
+        XCTAssertEqual(model.draft, "Keep this draft")
+        XCTAssertNotNil(model.promptSuggestionFailure)
+        XCTAssertFalse(model.isSuggestingPrompt)
+        XCTAssertNil(model.storageIssue)
+        XCTAssertNil(model.replyIssue)
+    }
+
+    @MainActor
+    func testCancelledTopicAndStartingConversationIgnoreLateSuggestion() async throws {
+        let started = expectation(description: "Topic is in flight")
+        let probe = TopicSuggestionProbe(pause: true, onStart: { started.fulfill() })
+        let model = ConversationViewModel(history: [], promptGenerator: { try await probe.suggest($0) })
+        model.prompt = "旅行"
+        let pending = model.suggestPrompt()
+        await fulfillment(of: [started], timeout: 2)
+        XCTAssertTrue(model.startConversation())
+        let session = try XCTUnwrap(model.activeSessionID)
+        let history = model.history
+        await probe.release()
+        await pending?.value
+        XCTAssertEqual(model.activeSessionID, session)
+        XCTAssertEqual(model.prompt, "旅行")
+        XCTAssertEqual(model.history, history)
+        XCTAssertFalse(model.isSuggestingPrompt)
+        XCTAssertNil(model.promptSuggestionFailure)
+    }
+
+    @MainActor
+    func testTopicFailureRetriesSameBodyAndInvalidInputMakesNoCall() async throws {
+        let probe = TopicSuggestionProbe(failFirst: true)
+        let model = ConversationViewModel(history: [], promptGenerator: { try await probe.suggest($0) })
+        model.prompt = "旅行"
+        await model.suggestPrompt()?.value
+        XCTAssertNotNil(model.promptSuggestionFailure)
+        XCTAssertEqual(model.prompt, "旅行")
+        XCTAssertFalse(model.isSuggestingPrompt)
+        model.cancelPromptSuggestion()
+        let before = await probe.calls
+        XCTAssertEqual(before.count, 1)
+        await model.suggestPrompt()?.value
+        let after = await probe.calls
+        XCTAssertEqual(after.count, 2)
+        XCTAssertEqual(after[0], after[1])
+        XCTAssertNil(model.promptSuggestionFailure)
+        XCTAssertNil(model.replyIssue)
+        XCTAssertNil(model.storageIssue)
+        model.prompt = String(repeating: "x", count: 4001)
+        XCTAssertNil(model.suggestPrompt())
+        let final = await probe.calls
+        XCTAssertEqual(final.count, 2)
+        XCTAssertEqual(model.prompt.utf16.count, 4001)
+    }
+
+    func testTopicContractsRejectMismatchedEmptyOversizedAndRepeatedResults() throws {
+        let request = try PromptSuggestionRequest(currentPrompt: "Current", overallPreferences: "", recentTopics: ["Older"])
+        XCTAssertThrowsError(try PromptSuggestionRequest(currentPrompt: String(repeating: "x", count: 4001), overallPreferences: "", recentTopics: []))
+        XCTAssertThrowsError(try PromptSuggestionRequest(currentPrompt: "", overallPreferences: "", recentTopics: ["a", "b", "c", "d"]))
+        for text in ["", " ", "Current", "Older", String(repeating: "x", count: 1001)] {
+            let response = PromptSuggestionResponse(requestID: request.requestID, suggestionVersion: request.suggestionVersion, text: text, model: "test")
+            XCTAssertThrowsError(try response.validate(for: request))
+        }
+        XCTAssertThrowsError(try PromptSuggestionResponse(requestID: UUID().uuidString, suggestionVersion: request.suggestionVersion, text: "New", model: "test").validate(for: request))
+    }
+
+    @MainActor
+    func testPartnerChineseTranslationIsAvailableExplicitAndDoesNotChangePracticeData() async throws {
+        let probe = TranslationProbe(text: "你想喝点茶吗？")
+        let id = UUID().uuidString
+        let partner = Message(conversationID: id, senderRole: .aiPartner, modality: .written, content: .text("Would you like some tea?"))
+        let session = ConversationSession(id: id, title: "Tea", prompt: "Tea", messages: [partner], settings: .init())
+        let model = ConversationViewModel(history: [session], messageTranslator: { try await probe.translate($0) })
+        XCTAssertTrue(model.openConversation(id))
+        XCTAssertTrue(model.isAvailable(.translate, for: partner))
+        model.draft = "Keep this draft"
+        model.selectMessage(partner.id)
+        model.perform(.translate, on: partner.id)
+        await model.waitForPendingTranslations()
+        XCTAssertEqual(model.detailText(for: partner), "你想喝点茶吗？") // Injected result, not a live quality check.
+        model.perform(.translate, on: partner.id)
+        model.perform(.translate, on: partner.id)
+        await model.waitForPendingTranslations()
+        let calls = await probe.calls
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertEqual(calls[0].text, "Would you like some tea?")
+        XCTAssertEqual(calls[0].textSource, .messageText)
+        XCTAssertEqual(model.history, [session])
+        XCTAssertEqual(model.messageVersions, [partner])
+        XCTAssertEqual(model.draft, "Keep this draft")
+        XCTAssertTrue(model.grammarObservations.isEmpty)
+        XCTAssertTrue(model.history[0].grammarEvaluationJobs.isEmpty)
+    }
+}
+
+private actor TopicSuggestionProbe {
+    private(set) var calls: [PromptSuggestionRequest] = []
+    private let failFirst: Bool
+    private let pause: Bool
+    private let onStart: @Sendable () -> Void
+    private var released = false
+    private var continuation: CheckedContinuation<Void, Never>?
+    init(failFirst: Bool = false, pause: Bool = false, onStart: @escaping @Sendable () -> Void = {}) {
+        self.failFirst = failFirst; self.pause = pause; self.onStart = onStart
+    }
+    func suggest(_ request: PromptSuggestionRequest) async throws -> PromptSuggestionResponse {
+        calls.append(request)
+        onStart()
+        if pause && !released { await withCheckedContinuation { continuation = $0 } }
+        if failFirst && calls.count == 1 { throw ConversationReplyError.unavailable }
+        let text = calls.count == 1 ? "我想练习在咖啡店点单，请扮演店员。" : "我想练习在火车站买票，请扮演售票员。"
+        return .init(requestID: request.requestID, suggestionVersion: request.suggestionVersion, text: text, model: "test")
+    }
+    func release() { released = true; continuation?.resume(); continuation = nil }
 }

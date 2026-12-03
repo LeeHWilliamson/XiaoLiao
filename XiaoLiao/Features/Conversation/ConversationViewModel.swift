@@ -8,6 +8,7 @@ final class ConversationViewModel {
     typealias ReplyGenerator = @Sendable (ConversationReplyRequest) async throws -> ConversationReplyResponse
     typealias GrammarEvaluator = @Sendable (GrammarEvaluationRequest) async throws -> GrammarEvaluationResponse
     typealias AudioTranscriber = @Sendable (LocalAudioClip) async throws -> Message.Transcription
+    typealias PromptGenerator = @Sendable (PromptSuggestionRequest) async throws -> PromptSuggestionResponse
     typealias MessageTranslator = @Sendable (MessageTranslationRequest) async throws -> MessageTranslationResponse
     struct TranslationState {
         let request: MessageTranslationRequest
@@ -94,7 +95,18 @@ final class ConversationViewModel {
     }
     var canSubmitMessage: Bool { !hasPendingResponse }
 
-    var prompt = ""
+    @ObservationIgnored private let promptGenerator: PromptGenerator?
+    @ObservationIgnored private var promptSuggestionTask: Task<Void, Never>?
+    @ObservationIgnored private var promptSuggestionRequest: PromptSuggestionRequest?
+    @ObservationIgnored private var promptSuggestionGeneration = UUID()
+    @ObservationIgnored private var promptRevision = 0
+    @ObservationIgnored private var recentSuggestedTopics: [String] = []
+    private(set) var isSuggestingPrompt = false
+    private(set) var promptSuggestionFailure: String?
+    var usesLivePromptSuggestions: Bool { promptGenerator != nil }
+    var prompt = "" {
+        didSet { if prompt != oldValue { promptRevision += 1 } }
+    }
     var draft = ""
     var inputMode: InputMode = .voice
     private(set) var isSystemMessageMode = false
@@ -134,7 +146,7 @@ final class ConversationViewModel {
     init(history: [ConversationSession]? = nil, audio: ConversationAudioController? = nil,
          textAnalyzer: TextAnalyzer? = nil, replyGenerator: ReplyGenerator? = nil, grammarEvaluator: GrammarEvaluator? = nil,
          audioTranscriber: AudioTranscriber? = nil, learningPreferences: LearningPreferencesStore? = nil,
-         messageTranslator: MessageTranslator? = nil) {
+         messageTranslator: MessageTranslator? = nil, promptGenerator: PromptGenerator? = nil) {
         let preferences = learningPreferences ?? LearningPreferencesStore()
         self.learningPreferences = preferences
         self.partnerVoice = preferences.partnerVoice
@@ -142,6 +154,7 @@ final class ConversationViewModel {
         self.audio = audio ?? ConversationAudioController()
         self.replyGenerator = replyGenerator
         self.messageTranslator = messageTranslator
+        self.promptGenerator = promptGenerator
         self.grammarEvaluator = grammarEvaluator
         self.audioTranscriber = audioTranscriber
         self.textAnalyzer = textAnalyzer ?? { message in
@@ -157,9 +170,9 @@ final class ConversationViewModel {
                            textAnalyzer: TextAnalyzer? = nil, replyGenerator: ReplyGenerator? = nil,
                            grammarEvaluator: GrammarEvaluator? = nil, audioTranscriber: AudioTranscriber? = nil,
                            learningPreferences: LearningPreferencesStore? = nil,
-                           messageTranslator: MessageTranslator? = nil) -> ConversationViewModel {
+                           messageTranslator: MessageTranslator? = nil, promptGenerator: PromptGenerator? = nil) -> ConversationViewModel {
         let model = ConversationViewModel(history: [], audio: audio, textAnalyzer: textAnalyzer,
-                                          replyGenerator: replyGenerator, grammarEvaluator: grammarEvaluator, audioTranscriber: audioTranscriber, learningPreferences: learningPreferences, messageTranslator: messageTranslator)
+                                          replyGenerator: replyGenerator, grammarEvaluator: grammarEvaluator, audioTranscriber: audioTranscriber, learningPreferences: learningPreferences, messageTranslator: messageTranslator, promptGenerator: promptGenerator)
         model.storageDirectory = directory ?? ConversationHistoryStore.defaultDirectory
         model.retryLoadingHistory()
         return model
@@ -169,9 +182,9 @@ final class ConversationViewModel {
                            textAnalyzer: TextAnalyzer? = nil, replyGenerator: ReplyGenerator? = nil,
                            grammarEvaluator: GrammarEvaluator? = nil, audioTranscriber: AudioTranscriber? = nil,
                            learningPreferences: LearningPreferencesStore? = nil,
-                           messageTranslator: MessageTranslator? = nil) -> ConversationViewModel {
+                           messageTranslator: MessageTranslator? = nil, promptGenerator: PromptGenerator? = nil) -> ConversationViewModel {
         let model = ConversationViewModel(history: [], audio: audio, textAnalyzer: textAnalyzer,
-                                          replyGenerator: replyGenerator, grammarEvaluator: grammarEvaluator, audioTranscriber: audioTranscriber, learningPreferences: learningPreferences, messageTranslator: messageTranslator)
+                                          replyGenerator: replyGenerator, grammarEvaluator: grammarEvaluator, audioTranscriber: audioTranscriber, learningPreferences: learningPreferences, messageTranslator: messageTranslator, promptGenerator: promptGenerator)
         model.storageDirectory = store.directory
         model.historyStore = store
         model.retryLoadingHistory()
@@ -216,8 +229,67 @@ final class ConversationViewModel {
         settings = updated
     }
 
-    func suggestPrompt() {
-        prompt = MockConversation.prompt
+    @discardableResult
+    func suggestPrompt() -> Task<Void, Never>? {
+        guard let promptGenerator else {
+            prompt = MockConversation.prompt
+            return nil
+        }
+        guard activeSessionID == nil, !isSuggestingPrompt else { return nil }
+        let request: PromptSuggestionRequest
+        do {
+            if let previous = promptSuggestionRequest, previous.currentPrompt == prompt,
+               previous.overallPreferences == learningPreferences.text, previous.recentTopics == recentSuggestedTopics {
+                request = previous
+            } else {
+                request = try .init(currentPrompt: prompt, overallPreferences: learningPreferences.text, recentTopics: recentSuggestedTopics)
+            }
+        } catch {
+            promptSuggestionFailure = error.localizedDescription
+            return nil
+        }
+        promptSuggestionRequest = request
+        promptSuggestionFailure = nil
+        isSuggestingPrompt = true
+        let revision = promptRevision
+        let token = UUID()
+        promptSuggestionGeneration = token
+        let task = Task { [weak self] in
+            do {
+                try Task.checkCancellation()
+                let response = try await promptGenerator(request)
+                try response.validate(for: request)
+                guard let self, !Task.isCancelled, promptSuggestionGeneration == token else { return }
+                guard activeSessionID == nil, promptRevision == revision else {
+                    promptSuggestionFailure = "Your topic changed while the suggestion was being generated. Your text was kept."
+                    finishPromptSuggestion(token)
+                    return
+                }
+                prompt = response.text
+                recentSuggestedTopics = Array((recentSuggestedTopics + [response.text]).suffix(3))
+                promptSuggestionRequest = nil
+                finishPromptSuggestion(token)
+            } catch {
+                guard let self, !Task.isCancelled, promptSuggestionGeneration == token else { return }
+                promptSuggestionFailure = error.localizedDescription
+                finishPromptSuggestion(token)
+            }
+        }
+        promptSuggestionTask = task
+        return task
+    }
+
+    private func finishPromptSuggestion(_ token: UUID) {
+        guard promptSuggestionGeneration == token else { return }
+        isSuggestingPrompt = false
+        promptSuggestionTask = nil
+    }
+
+    func cancelPromptSuggestion() {
+        promptSuggestionGeneration = UUID()
+        promptSuggestionTask?.cancel()
+        promptSuggestionTask = nil
+        isSuggestingPrompt = false
     }
 
     @discardableResult
@@ -854,6 +926,8 @@ final class ConversationViewModel {
     }
 
     private func resetPresentation() {
+        cancelPromptSuggestion()
+        promptSuggestionFailure = nil
         leaveFeed()
         grammarDiscussionTargetID = nil
         selectedMessageID = nil

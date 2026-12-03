@@ -30,7 +30,7 @@ final class ConversationViewModelTests: XCTestCase {
         model.perform(.transcribe, on: partner.id)
         XCTAssertEqual(model.detailText(for: partner), "Do you love turtles?")
         model.perform(.translate, on: partner.id)
-        XCTAssertEqual(model.detailText(for: partner), "我今天喝了杯咖啡")
+        XCTAssertEqual(model.detailText(for: partner), "你喜欢海龟吗？")
         model.selectMessage(learner.id)
         XCTAssertEqual(model.selectedMessageID, learner.id)
         model.selectMessage(learner.id)

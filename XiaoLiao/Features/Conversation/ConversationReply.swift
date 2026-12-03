@@ -185,6 +185,9 @@ nonisolated struct ConversationReplyService: Sendable {
         catch { throw ConversationReplyError.unavailable }
         guard let response = response as? HTTPURLResponse else { throw ConversationReplyError.invalidResponse }
         guard response.statusCode == 200 else {
+            if response.statusCode == 404, path == "v1/prompts/suggest" {
+                throw ConversationReplyError.server("AI topic suggestions are not available on this server yet. Deploy the latest Worker and retry.")
+            }
             if response.statusCode == 404, path == "v1/messages/speech" {
                 throw ConversationReplyError.server("Natural voice is not available on this server yet. Deploy the latest Worker or use device voice.")
             }
@@ -206,7 +209,7 @@ nonisolated struct ConversationReplyService: Sendable {
     }
 }
 
-/// Explicit, on-demand translation of one committed learner version. Never contains audio or chat history.
+/// Explicit, on-demand translation of one committed learner or English Chat partner version. Never contains audio or chat history.
 nonisolated struct MessageTranslationRequest: Codable, Equatable, Sendable {
     static let currentVersion = "translation-zh-Hans-v1"
     let requestID: String
@@ -218,8 +221,7 @@ nonisolated struct MessageTranslationRequest: Codable, Equatable, Sendable {
     let translationVersion: String
 
     init?(message: Message) {
-        guard message.senderRole == .user, (message.purpose == .conversationPractice || message.purpose == .guidedLearning),
-              message.status == .complete, message.origin != .fixture,
+        guard Self.isEligible(message),
               UUID(uuidString: message.id) != nil, UUID(uuidString: message.conversationID) != nil,
               message.revision > 0, message.revision <= 9_007_199_254_740_991,
               let source = message.statisticsText, source.text.utf16.count <= 4000,
@@ -233,9 +235,15 @@ nonisolated struct MessageTranslationRequest: Codable, Equatable, Sendable {
         translationVersion = Self.currentVersion
     }
 
+    private static func isEligible(_ message: Message) -> Bool {
+        message.status == .complete && message.origin != .fixture &&
+            ((message.senderRole == .user && (message.purpose == .conversationPractice || message.purpose == .guidedLearning))
+             || (message.senderRole == .aiPartner && message.purpose == .conversationPractice))
+    }
+
     func matches(_ message: Message) -> Bool {
         message.id == messageID && message.conversationID == conversationID && message.revision == messageRevision
-            && message.senderRole == .user && (message.purpose == .conversationPractice || message.purpose == .guidedLearning) && message.status == .complete
+            && Self.isEligible(message)
             && message.statisticsText?.source == textSource && message.statisticsText?.text == text
     }
 }
@@ -264,6 +272,51 @@ nonisolated struct MessageTranslationResponse: Codable, Equatable, Sendable {
 extension ConversationReplyService {
     func translateMessage(_ request: MessageTranslationRequest) async throws -> MessageTranslationResponse {
         let response: MessageTranslationResponse = try await send(request, path: "v1/messages/translate")
+        try response.validate(for: request)
+        return response
+    }
+}
+
+
+nonisolated struct PromptSuggestionRequest: Codable, Equatable, Sendable {
+    static let version = "topic-suggestion-v1"
+    let requestID: String
+    let suggestionVersion: String
+    let currentPrompt: String
+    let overallPreferences: String
+    let recentTopics: [String]
+
+    init(currentPrompt: String, overallPreferences: String, recentTopics: [String]) throws {
+        guard currentPrompt.utf16.count <= 4000, overallPreferences.utf16.count <= 2000,
+              recentTopics.count <= 3, recentTopics.allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.utf16.count <= 1000 }) else {
+            throw ConversationReplyError.server("Topics must be 4,000 characters or fewer and learning preferences 2,000 or fewer.")
+        }
+        requestID = UUID().uuidString
+        suggestionVersion = Self.version
+        self.currentPrompt = currentPrompt
+        self.overallPreferences = overallPreferences
+        self.recentTopics = recentTopics
+    }
+}
+
+nonisolated struct PromptSuggestionResponse: Codable, Equatable, Sendable {
+    let requestID: String
+    let suggestionVersion: String
+    let text: String
+    let model: String
+
+    func validate(for request: PromptSuggestionRequest) throws {
+        guard requestID == request.requestID, suggestionVersion == request.suggestionVersion,
+              suggestionVersion == PromptSuggestionRequest.version, !model.isEmpty, model.utf16.count <= 200,
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, text.utf16.count <= 1000,
+              text.trimmingCharacters(in: .whitespacesAndNewlines) != request.currentPrompt.trimmingCharacters(in: .whitespacesAndNewlines),
+              !request.recentTopics.contains(text.trimmingCharacters(in: .whitespacesAndNewlines)) else { throw ConversationReplyError.invalidResponse }
+    }
+}
+
+extension ConversationReplyService {
+    func suggestPrompt(_ request: PromptSuggestionRequest) async throws -> PromptSuggestionResponse {
+        let response: PromptSuggestionResponse = try await send(request, path: "v1/prompts/suggest")
         try response.validate(for: request)
         return response
     }

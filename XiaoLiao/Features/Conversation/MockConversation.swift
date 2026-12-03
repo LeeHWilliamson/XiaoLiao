@@ -50,8 +50,12 @@ enum MockConversation {
     }
 
     static func translation(for message: Message) -> String? {
-        guard !message.isEdit, message.purpose == .conversationPractice,
+        guard message.origin == .fixture, !message.isEdit, message.purpose == .conversationPractice,
               message.id.hasSuffix(".partner-audio") || message.id.hasSuffix(".learner-text") else { return nil }
-        return "我今天喝了杯咖啡"
+        switch message.statisticsText?.text {
+        case "Do you love turtles?": return "你喜欢海龟吗？"
+        case "Yes, I also love turtles!": return "是的，我也喜欢海龟！"
+        default: return nil
+        }
     }
 }

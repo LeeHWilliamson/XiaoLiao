@@ -42,6 +42,7 @@ struct XiaoLiaoApp: App {
                            grammarEvaluator: { request in try await service.evaluateGrammar(request) },
                            audioTranscriber: { clip in try await LocalSpeechTranscriber.transcribe(clip) },
                            learningPreferences: .configured(),
-                           messageTranslator: { request in try await service.translateMessage(request) })
+                           messageTranslator: { request in try await service.translateMessage(request) },
+                           promptGenerator: { request in try await service.suggestPrompt(request) })
     }
 }

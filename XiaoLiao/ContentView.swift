@@ -79,6 +79,7 @@ struct ContentView: View {
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background {
+                conversation.cancelPromptSuggestion()
                 conversation.audio.interrupt()
                 conversation.interruptTranscription()
             }

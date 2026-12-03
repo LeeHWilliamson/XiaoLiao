@@ -78,6 +78,7 @@ struct NewConversationView: View {
         .background { PaperBackground() }
         .foregroundStyle(XiaoLiaoTheme.ink)
         .toolbar(.hidden, for: .navigationBar)
+        .onDisappear { viewModel.cancelPromptSuggestion() }
     }
 
     private var practiceGuide: some View {
@@ -131,7 +132,10 @@ struct NewConversationView: View {
                             .renderingMode(.template).resizable().scaledToFit()
                             .frame(width: 20, height: 20)
                             .accessibilityHidden(true)
-                        Text(strings("帮我想个话题")).font(.subheadline)
+                        if viewModel.isSuggestingPrompt {
+                            ProgressView().tint(XiaoLiaoTheme.green)
+                        }
+                        Text(strings(viewModel.usesLivePromptSuggestions ? viewModel.isSuggestingPrompt ? "正在生成话题…" : "帮我想个话题" : "示例话题")).font(.subheadline)
                     }
                     .foregroundStyle(XiaoLiaoTheme.green)
                     .padding(.horizontal, 16)
@@ -139,8 +143,18 @@ struct NewConversationView: View {
                     .background(XiaoLiaoTheme.paper, in: RoundedRectangle(cornerRadius: 16))
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(strings("帮我想个提示吧"))
+                .disabled(viewModel.isSuggestingPrompt)
+                .accessibilityLabel(strings(viewModel.usesLivePromptSuggestions ? "帮我想个提示吧" : "示例话题"))
                 .accessibilityIdentifier("conversation.suggest")
+            }
+            if viewModel.usesLivePromptSuggestions {
+                Text(strings("AI 会参考当前话题和已保存的学习偏好；生成后可继续修改。"))
+                    .font(.caption).foregroundStyle(XiaoLiaoTheme.muted)
+            }
+            if let failure = viewModel.promptSuggestionFailure {
+                Text(strings.error(failure)).font(.callout).foregroundStyle(XiaoLiaoTheme.red)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("conversation.suggestionError")
             }
         }
         .padding(20)

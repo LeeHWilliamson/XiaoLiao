@@ -88,11 +88,14 @@ nonisolated struct AppStrings: Sendable {
     }.sorted { $0.specificity > $1.specificity }
 
     private static let english: [String: String] = [
+        "正在生成话题…": "Generating topic…",
+        "示例话题": "Example topic",
+        "AI 会参考当前话题和已保存的学习偏好；生成后可继续修改。": "AI uses your current topic and saved learning preferences. You can edit the suggestion.",
         "伙伴声音": "Partner voice",
-        "美式英语 · 男声": "American English · Male",
-        "美式英语 · 女声": "American English · Female",
-        "英式英语 · 男声": "British English · Male",
-        "英式英语 · 女声": "British English · Female",
+        "🇺🇸 Josh": "🇺🇸 Josh",
+        "🇺🇸 Faye": "🇺🇸 Faye",
+        "🇬🇧 Edward": "🇬🇧 Edward",
+        "🇬🇧 Sandra": "🇬🇧 Sandra",
         "用于英语聊天的语音播放；选择会保存在当前聊天中，也会用于新聊天。更换声音不会自动播放。": "Used for English Chat playback. Your choice is saved with this chat and used for new chats. Changing voice does not start playback.",
         "取消": "Cancel",
         "AI 生成语音": "AI-generated voice",

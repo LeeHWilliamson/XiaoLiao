@@ -9,10 +9,10 @@ nonisolated enum PartnerVoice: String, Codable, CaseIterable, Identifiable, Equa
     var id: String { rawValue }
     var title: String {
         switch self {
-        case .americanMale: "美式英语 · 男声"
-        case .americanFemale: "美式英语 · 女声"
-        case .britishMale: "英式英语 · 男声"
-        case .britishFemale: "英式英语 · 女声"
+        case .americanMale: "🇺🇸 Josh"
+        case .americanFemale: "🇺🇸 Faye"
+        case .britishMale: "🇬🇧 Edward"
+        case .britishFemale: "🇬🇧 Sandra"
         }
     }
     var deviceLanguage: String {

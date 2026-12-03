@@ -2,6 +2,7 @@ import { APIError, requestModelJSON } from "./provider.js";
 import { validateGrammarRequest, generateGrammarEvaluation } from "./grammar.js";
 import { validateTranslationRequest, generateTranslation } from "./translation.js";
 import { validateSpeechRequest, generateSpeech, speechConfiguration } from "./speech.js";
+import { validatePromptSuggestionRequest, generatePromptSuggestion } from "./prompt.js";
 
 // Native Worker APIs only. No provider SDK, client-supplied model, tools, or API keys.
 const MAX_BODY = 100_000;
@@ -189,7 +190,7 @@ export default {
         }
         return json({ status: "ok" });
       }
-      if (!["/v1/conversations/respond", "/v1/grammar/evaluate", "/v1/messages/translate", "/v1/messages/speech"].includes(path)) return json({ error: { code: "not_found", message: "Not found", retryable: false } }, 404);
+      if (!["/v1/conversations/respond", "/v1/grammar/evaluate", "/v1/messages/translate", "/v1/messages/speech", "/v1/prompts/suggest"].includes(path)) return json({ error: { code: "not_found", message: "Not found", retryable: false } }, 404);
       if (request.method !== "POST") return json({ error: { code: "method_not_allowed", message: "POST required", retryable: false } }, 405);
       const hasGradingAccess = gradingAccessIsConfigured(env);
       if ((path !== "/v1/messages/speech" && !env.OPENAI_API_KEY) || (!env.XIAOLIAO_CLIENT_TOKEN && !hasGradingAccess) || !env.CHAT_GATEWAY) {
@@ -202,12 +203,13 @@ export default {
       const isGrammar = path === "/v1/grammar/evaluate";
       const isTranslation = path === "/v1/messages/translate";
       const isSpeech = path === "/v1/messages/speech";
-      const validate = isSpeech ? validateSpeechRequest : isTranslation ? validateTranslationRequest : isGrammar ? validateGrammarRequest : validateRequest;
+      const isPrompt = path === "/v1/prompts/suggest";
+      const validate = isPrompt ? validatePromptSuggestionRequest : isSpeech ? validateSpeechRequest : isTranslation ? validateTranslationRequest : isGrammar ? validateGrammarRequest : validateRequest;
       const value = validate(await readJSON(request));
       if (isSpeech) speechConfiguration(env, value);
       // One beta-wide gate: changing device IDs cannot bypass the paid-call limits.
       const gateway = env.CHAT_GATEWAY.get(env.CHAT_GATEWAY.idFromName("private-beta"));
-      return await gateway.fetch(new Request(isSpeech ? "https://gateway.internal/speech" : isTranslation ? "https://gateway.internal/translation" : isGrammar ? "https://gateway.internal/grammar" : "https://gateway.internal/respond", {
+      return await gateway.fetch(new Request(isPrompt ? "https://gateway.internal/prompt" : isSpeech ? "https://gateway.internal/speech" : isTranslation ? "https://gateway.internal/translation" : isGrammar ? "https://gateway.internal/grammar" : "https://gateway.internal/respond", {
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(value)
       }));
     } catch (error) { return failure(error); }
@@ -222,11 +224,12 @@ export class ConversationGateway {
       const isGrammar = new URL(httpRequest.url).pathname === "/grammar";
       const isTranslation = new URL(httpRequest.url).pathname === "/translation";
       const isSpeech = new URL(httpRequest.url).pathname === "/speech";
-      const validate = isSpeech ? validateSpeechRequest : isTranslation ? validateTranslationRequest : isGrammar ? validateGrammarRequest : validateRequest;
+      const isPrompt = new URL(httpRequest.url).pathname === "/prompt";
+      const validate = isPrompt ? validatePromptSuggestionRequest : isSpeech ? validateSpeechRequest : isTranslation ? validateTranslationRequest : isGrammar ? validateGrammarRequest : validateRequest;
       const request = validate(await readJSON(httpRequest));
       if (isSpeech) speechConfiguration(this.env, request);
       const hash = await digest(JSON.stringify(request));
-      const key = `${isSpeech ? "speech" : isTranslation ? "translation" : isGrammar ? "grammar" : "reply"}:${request.requestID}`;
+      const key = `${isPrompt ? "prompt" : isSpeech ? "speech" : isTranslation ? "translation" : isGrammar ? "grammar" : "reply"}:${request.requestID}`;
       const now = Date.now();
       const cached = await this.state.storage.transaction(async storage => {
         const previous = await storage.get(key);
@@ -267,7 +270,7 @@ export class ConversationGateway {
       if (cached) return json(cached);
       if (await this.state.storage.getAlarm() === null) await this.state.storage.setAlarm(now + 3_600_000);
       try {
-        const result = isSpeech ? await generateSpeech(request, this.env) : isTranslation ? await generateTranslation(request, this.env)
+        const result = isPrompt ? await generatePromptSuggestion(request, this.env) : isSpeech ? await generateSpeech(request, this.env) : isTranslation ? await generateTranslation(request, this.env)
           : isGrammar ? await generateGrammarEvaluation(request, this.env) : await generateReply(request, this.env);
         if (isSpeech) {
           // Chunk audio JSON below storage value limits; commit every part and its
@@ -296,7 +299,8 @@ export class ConversationGateway {
     const grammar = await this.state.storage.list({ prefix: "grammar:" });
     const translations = await this.state.storage.list({ prefix: "translation:" });
     const speech = await this.state.storage.list({ prefix: "speech:" });
-    const entries = new Map([...replies, ...grammar, ...translations, ...speech]);
+    const prompts = await this.state.storage.list({ prefix: "prompt:" });
+    const entries = new Map([...replies, ...grammar, ...translations, ...speech, ...prompts]);
     const expired = [...entries].filter(([, value]) => value.expiresAt <= now).map(([key]) => key);
     for (let i = 0; i < expired.length; i += 64) await this.state.storage.delete(expired.slice(i, i + 64));
     if (entries.size > expired.length) await this.state.storage.setAlarm(now + 3_600_000);
