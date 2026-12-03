@@ -53,7 +53,7 @@ test("guided replies cannot rewrite preferences or explicit settings", async () 
   assert.deepEqual(result.settings, value.settings);
   assert.deepEqual(result.explicitSettingKeys, []);
   assert.equal(result.conversationAdjustments, "");
-  assert.equal(result.promptVersion, "xiaoliao-text-v3-guided-learning");
+  assert.equal(result.promptVersion, "xiaoliao-text-v4-partner-boundaries");
 });
 
 test("guided requests share auth, quotas and stable reply caching without a grammar provider call", async t => {

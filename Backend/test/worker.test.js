@@ -90,7 +90,7 @@ test("raw Responses output is parsed after reasoning items; keys never leave the
   assert.equal(body.requestID, request.requestID);
   assert.equal(body.conversationID, request.conversationID);
   assert.equal(body.model, "gpt-6.1-terra");
-  assert.equal(body.promptVersion, "xiaoliao-text-v3-guided-learning");
+  assert.equal(body.promptVersion, "xiaoliao-text-v4-partner-boundaries");
   assert.ok(!JSON.stringify(body).includes("server-only-test-key"));
 });
 test("system requests return only a system answer and validated changed settings", async t => {
@@ -212,7 +212,7 @@ test("versioned preferences are bounded, typed, and preserved as separate unpriv
   assert.equal(JSON.parse(body.input[0].content).overallPreferences, request.overallPreferences);
   assert.ok(!body.instructions.includes(request.overallPreferences));
   assert.match(body.instructions, /prompt overrides conflicting overallPreferences/);
-  assert.match(body.instructions, /Questions and one-off requests/);
+  assert.match(providerBody({ ...validated, kind: "system" }, "test").instructions, /Questions and one-off requests/);
   assert.match(body.instructions, /explicitSettingKeys/);
   assert.ok(body.text.format.schema.required.includes("conversationAdjustments"));
   for (const change of [ { preferencesVersion: 2 }, { overallPreferences: "x".repeat(2001) },

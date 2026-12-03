@@ -697,3 +697,12 @@ User reports all four voices fail with the former generic provider rejection des
 Added bounded, allowlisted handling of current/legacy ElevenLabs error envelopes with fixed permission/authentication/quota/voice/model/plan/request/rate/outage explanations, numeric upstream HTTP status and known enum code. No raw messages/unknown codes/parameters/request IDs/text/keys are forwarded. Our HTTP status remains 502 for provider authentication failures, preserving grading credentials. No paid request, new endpoint, automatic retry, secret read or deployment performed. Worker deployment followed by existing Retry voice will expose the account-specific diagnostic without an app rebuild.
 
 Validation: all 74 mocked backend tests passed (0 failures), including 3 new error-classification/privacy/Worker-retry tests with broad table cases. Actual provider cause and live playback remain pending the deployed retry. See Docs/PARTNER_VOICE.md troubleshooting.
+
+
+## English-only conversational partner — 2026-12-02 (source complete; deployment/live acceptance pending)
+
+Partner instructions now keep the character English-only: Chinese learner dialogue receives an English restatement request rather than a translated/semantic answer. Chinese configuration can still set up scenarios. The partner continues through understandable imperfect English without grammar/spelling/proficiency callouts, correction recasts or teaching; unclear meaning receives ordinary clarification. Explicit language-help requests defer to the referee in English. Strong role boundaries take priority over prose controls/history/current requests.
+
+Separated active role instructions so partner requests no longer contain Chinese tutoring/referee directives. Guided Learning and quick referee preserve their Chinese assistance. Grammar suggestions/evaluator/statistics, translation actions, speech and storage remain unchanged. Version is xiaoliao-text-v4-partner-boundaries for new generations; historical/cached same-ID results are retained.
+
+Validation: all 77 mocked backend tests passed, including three new role-boundary/separation/Worker-wiring cases. No deployment/live model request performed; these tests validate the instructions and transport rather than behavioral compliance. Deploy updated Worker (no client rebuild) and perform the live checks in Docs/BACKEND_SETUP.md.
